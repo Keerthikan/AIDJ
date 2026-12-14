@@ -7,7 +7,7 @@ namespace AIDJ
     {
         public static void HandleInput(DjEngine engine, double posSeconds)
         {
-            if (engine == null) return;
+            if (engine == null || Console.IsInputRedirected) return;
 
             if (!Console.KeyAvailable) return;
 
@@ -37,15 +37,19 @@ namespace AIDJ
             string midBar  = new string('█', Math.Min(25, (int)(bands[1] * 700))).PadRight(25);
             string highBar = new string('█', Math.Min(25, (int)(bands[2] * 1000))).PadRight(25);
 
-            // Lock the cursor to the top of the interface to avoid flicker
-            Console.SetCursorPosition(0, 8);
-
-            // Clear a fixed number of lines under the cursor to avoid overlap
-            for (int i = 0; i < 15; i++)
+            if (!Console.IsOutputRedirected)
             {
-                Console.WriteLine(new string(' ', Console.WindowWidth - 1));
+                int width = Math.Max(55, Console.WindowWidth);
+                // Lock the cursor to the top of the interface to avoid flicker
+                Console.SetCursorPosition(0, 8);
+
+                // Clear a fixed number of lines under the cursor to avoid overlap
+                for (int i = 0; i < 15; i++)
+                {
+                    Console.WriteLine(new string(' ', width - 1));
+                }
+                Console.SetCursorPosition(0, 8);
             }
-            Console.SetCursorPosition(0, 8);
 
             Console.WriteLine("================ AI DJ DEBUG MONITOR ================");
             Console.WriteLine($">> NOW:  {current.Title.PadRight(30).Substring(0, 30)} [{current.Key ?? "???"}] {current.Bpm:F1} BPM");
