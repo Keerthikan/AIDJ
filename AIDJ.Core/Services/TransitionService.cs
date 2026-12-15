@@ -1,4 +1,4 @@
-﻿using ManagedBass;
+using ManagedBass;
 using ManagedBass.Fx;
 using System.Threading.Tasks;
 using AIDJ.Core.Services;
@@ -100,28 +100,21 @@ namespace AIDJ.Core.Services
             Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Volume, first.VolumeB);
             Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Tempo, first.TempoPercentB - 100f);
 
-            // Set up simple high/low-pass filters for A and B
-            int fxA = Bass.ChannelSetFX(outgoingHandle, EffectType.BQF, 1);
-            int fxB = Bass.ChannelSetFX(incomingHandle, EffectType.BQF, 1);
+            // Set up 3-band style DJ EQ (LowShelf bass-swap @180Hz + PeakingEQ mid carve @1000Hz) on both decks
+            int fxLowA = Bass.ChannelSetFX(outgoingHandle, EffectType.BQF, 1);
+            int fxMidA = Bass.ChannelSetFX(outgoingHandle, EffectType.BQF, 2);
+            int fxLowB = Bass.ChannelSetFX(incomingHandle, EffectType.BQF, 1);
+            int fxMidB = Bass.ChannelSetFX(incomingHandle, EffectType.BQF, 2);
 
-            var filterA = new BQFParameters
-            {
-                lFilter = BQFType.HighPass,
-                fCenter = first.FilterCutoffA,
-                fGain = 0,
-                fBandwidth = 1f
-            };
+            var lowA = new BQFParameters { lFilter = BQFType.LowShelf, fCenter = 180f, fGain = first.LowGainDbA, fBandwidth = 1f, fS = 0.8f };
+            var midA = new BQFParameters { lFilter = BQFType.PeakingEQ, fCenter = 1000f, fGain = first.MidGainDbA, fBandwidth = 1.5f };
+            var lowB = new BQFParameters { lFilter = BQFType.LowShelf, fCenter = 180f, fGain = first.LowGainDbB, fBandwidth = 1f, fS = 0.8f };
+            var midB = new BQFParameters { lFilter = BQFType.PeakingEQ, fCenter = 1000f, fGain = first.MidGainDbB, fBandwidth = 1.5f };
 
-            var filterB = new BQFParameters
-            {
-                lFilter = BQFType.LowPass,
-                fCenter = first.FilterCutoffB,
-                fGain = 0,
-                fBandwidth = 1f
-            };
-
-            Bass.FXSetParameters(fxA, filterA);
-            Bass.FXSetParameters(fxB, filterB);
+            if (fxLowA != 0) Bass.FXSetParameters(fxLowA, lowA);
+            if (fxMidA != 0) Bass.FXSetParameters(fxMidA, midA);
+            if (fxLowB != 0) Bass.FXSetParameters(fxLowB, lowB);
+            if (fxMidB != 0) Bass.FXSetParameters(fxMidB, midB);
 
             // Start both streams
             Bass.ChannelPlay(outgoingHandle);
@@ -138,13 +131,13 @@ namespace AIDJ.Core.Services
                 Bass.ChannelSetAttribute(outgoingHandle, ChannelAttribute.Volume, p.VolumeA);
                 Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Volume, p.VolumeB);
 
-                // Filter sweeps
-                filterA.fCenter = p.FilterCutoffA;
-                filterB.fCenter = p.FilterCutoffB;
-                Bass.FXSetParameters(fxA, filterA);
-                Bass.FXSetParameters(fxB, filterB);
+                // 3-band DJ EQ (LowShelf bass-swap + Mid carve)
+                if (fxLowA != 0) { lowA.fGain = p.LowGainDbA; Bass.FXSetParameters(fxLowA, lowA); }
+                if (fxMidA != 0) { midA.fGain = p.MidGainDbA; Bass.FXSetParameters(fxMidA, midA); }
+                if (fxLowB != 0) { lowB.fGain = p.LowGainDbB; Bass.FXSetParameters(fxLowB, lowB); }
+                if (fxMidB != 0) { midB.fGain = p.MidGainDbB; Bass.FXSetParameters(fxMidB, midB); }
 
-                // Tempo på B (glider jævnt fra A-tilpasset tempo tilbage til 0% = naturlig hastighed)
+                // Tempo på B (fase-låst til A under blend, glider derefter tilbage til 0%)
                 float tempoDelta = p.TempoPercentB - 100f;
                 Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Tempo, tempoDelta);
 
@@ -154,9 +147,9 @@ namespace AIDJ.Core.Services
                 lastTime = p.TimeSeconds;
             }
 
-            // Fjern low-pass filteret på B og sæt tempo til præcis 0% så B spiller rent videre
-            if (fxB != 0)
-                Bass.ChannelRemoveFX(incomingHandle, fxB);
+            // Fjern EQ-filtrene på B og sæt tempo til præcis 0% så B spiller rent videre
+            if (fxLowB != 0) Bass.ChannelRemoveFX(incomingHandle, fxLowB);
+            if (fxMidB != 0) Bass.ChannelRemoveFX(incomingHandle, fxMidB);
             Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Tempo, 0f);
             Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Volume, 1f);
 

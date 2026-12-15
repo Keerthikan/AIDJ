@@ -13,6 +13,8 @@ namespace AIDJ.Core.Services
         public double StartOffsetB { get; set; }
         public double DropAnchorB { get; set; }
         public string EntryReasonB { get; set; }
+        public string Style { get; set; } = "Blend";
+        public bool UseEchoOutA { get; set; }
         public List<TransitionPoint> Points { get; set; } = new();
     }
 
@@ -23,6 +25,10 @@ namespace AIDJ.Core.Services
         public float VolumeB { get; set; }
         public float FilterCutoffA { get; set; }
         public float FilterCutoffB { get; set; }
+        public float LowGainDbA { get; set; }
+        public float MidGainDbA { get; set; }
+        public float LowGainDbB { get; set; }
+        public float MidGainDbB { get; set; }
         public float TempoPercentB { get; set; }
     }
 
@@ -71,56 +77,150 @@ namespace AIDJ.Core.Services
             var next = ctx.Next;
 
             float effectiveBpmDiff = TrackAnalysisService.CalculateEffectiveBpmDiff(current.Bpm, next.Bpm);
-            bool harmonicMerge = current.Key != null && next.Key != null &&
-                                 TrackAnalysisService.IsHarmonicNeighbor(current.Key, next.Key) &&
-                                 effectiveBpmDiff <= 10.0f;
+            bool isHarmonic = current.Key != null && next.Key != null &&
+                              TrackAnalysisService.IsHarmonicNeighbor(current.Key, next.Key);
+            bool harmonicMerge = isHarmonic && effectiveBpmDiff <= 10.0f;
 
-            // 1. Phrase-quantized transition duration (in whole bars of B so B's drop hits cleanly on the 1-beat!)
+            // 1. Phrase-quantized base transition duration (in whole bars of B)
             double barLenB = next.Bpm > 30 ? (60.0 / next.Bpm) * 4.0 : 2.0;
-            int mixBars = harmonicMerge ? 8 : 4; // 8 bars (~13-16s) for harmonic blends, 4 bars (~6.5-8.5s) for surgical/rap transitions
-            double duration = Math.Clamp(mixBars * barLenB, 5.0, 16.0);
+            int mixBars = harmonicMerge ? 6 : 4;
+            double duration = Math.Clamp(mixBars * barLenB, 4.5, 12.0);
 
-            // 2. Choose structural Exit Anchor on Track A (e.g. End of Chorus 3 before Outro, NEVER waiting for dead tail!)
+            // 2. Choose structural Exit Anchor on Track A and refine it against lyric boundaries
             var chosenExit = ChooseStructuralExit(current);
-            double exitAnchorA = chosenExit.Time;
+            double exitAnchorA = RefineExitAnchorA(chosenExit.Time, current.Lyrics);
             string exitReasonA = chosenExit.Reason;
 
-            // 3. Choose structural Drop Anchor on Track B (e.g. start of Chorus 1 / Drop 1)
+            // 3. Choose structural Entry Anchor on Track B, avoiding vocal-on-vocal clashes and mid-verse starts
             var dropCandidateB = next.EntryCandidates?.FirstOrDefault() ??
                                  new MixCandidatePoint { Time = next.MixInPoint, Reason = "MixInPoint", Score = 0.8f };
             double dropAnchorB = dropCandidateB.Time;
+            double firstLyricB = GetFirstLyricStart(next.Lyrics);
 
-            // Align B's drop with A's structural exit!
-            // If B's intro before drop is shorter than duration, shrink duration to match available intro so we don't start < 0s
             double startOffsetB;
             string entryReasonB;
+            string style = harmonicMerge ? "HarmonicBlend" : "StandardBlend";
+            bool useEchoOutA = false; // Clean 3-band DJ EQ swap instead of echo-out
 
-            if (dropAnchorB >= 3.5)
+            // Case A: Track B starts with vocals almost immediately (< 3.0s, e.g., Doja @0.0s, What's My Name @1.4s).
+            // Never jump into the middle of Track B's opening verse/hook — do a crisp DJ beat-synced drop from 0.0s!
+            if (firstLyricB >= 0 && firstLyricB < 3.0)
             {
-                if (duration > dropAnchorB)
-                    duration = Math.Max(3.5, dropAnchorB);
+                style = "VocalImmediateCut";
+                duration = Math.Clamp(firstLyricB > 0.8 ? firstLyricB + 0.3 : barLenB * 0.5, 0.8, 1.8);
+                startOffsetB = 0.0;
+                dropAnchorB = 0.0;
+                entryReasonB = $"Clean drop-in @0.0s (avoids mid-vocal start; first vocal @{firstLyricB:F1}s)";
+                LastPatternBeats = 4;
+            }
+            else if (dropAnchorB >= 3.5)
+            {
+                // Check if aligning to dropAnchorB would overlap Track B's intro vocals with Track A
+                double candidateStartB = Math.Max(0.0, dropAnchorB - duration);
+                double bVocalSecsInIntro = ComputeActiveVocalSeconds(next.Lyrics, candidateStartB, dropAnchorB);
 
-                startOffsetB = Math.Max(0.0, dropAnchorB - duration);
-                entryReasonB = $"Intro lead-in -> {dropCandidateB.Reason} @{dropAnchorB:F1}s";
-                LastPatternBeats = mixBars * 4;
+                // If Track B has heavy intro vocals (> 2.2s) BEFORE dropAnchorB, but has a clean vocal-free intro
+                // before firstLyricB (e.g. Mwaki 0..8.1s, French Montana 0..15.0s), finish the blend at firstLyricB!
+                if (bVocalSecsInIntro > 2.2 && firstLyricB >= 3.5)
+                {
+                    dropAnchorB = firstLyricB;
+                    if (duration > dropAnchorB)
+                        duration = Math.Max(3.5, dropAnchorB);
+
+                    // Cap overlap to 4 bars so dense mids/vocals don't linger too long
+                    duration = Math.Min(duration, Math.Clamp(barLenB * 4.0, 4.0, 9.0));
+                    startOffsetB = Math.Max(0.0, dropAnchorB - duration);
+                    entryReasonB = $"Vocal-free intro -> first vocal @{dropAnchorB:F1}s";
+                    style = harmonicMerge ? "HarmonicBlend" : "VocalSafeBlend";
+                    LastPatternBeats = (int)Math.Round(duration / (barLenB / 4.0));
+                }
+                else
+                {
+                    if (duration > dropAnchorB)
+                        duration = Math.Max(3.5, dropAnchorB);
+
+                    // If BPM gap is large (> 15 BPM) or non-harmonic with competing grooves, tighten to 2-4 bars
+                    if (effectiveBpmDiff > 15.0f && !harmonicMerge)
+                        duration = Math.Min(duration, Math.Clamp(barLenB * 3.0, 4.0, 6.5));
+
+                    startOffsetB = Math.Max(0.0, dropAnchorB - duration);
+                    entryReasonB = $"Intro lead-in -> {dropCandidateB.Reason} @{dropAnchorB:F1}s";
+                    LastPatternBeats = mixBars * 4;
+                }
             }
             else
             {
-                // Track B drops immediately at 0s -> find best bar-aligned intro entry via spectral groove match
-                double desiredDelta = ctx.TargetEnergy - ctx.CurrentEnergy;
-                startOffsetB = FindBestSpectralEntry(current, next, exitAnchorA, duration, desiredDelta, out int beatsUsed);
-                dropAnchorB = startOffsetB;
-                entryReasonB = $"Groove-matched entry @{startOffsetB:F1}s";
-                LastPatternBeats = beatsUsed;
+                // Track B has a short/beatless intro (e.g. Flashing Lights @2.8s)
+                if (firstLyricB >= 8.0)
+                {
+                    // Start cleanly at 0.0s (or first audible frame) inside the long vocal-free intro!
+                    duration = Math.Clamp(barLenB * 2.5, 4.0, 6.0);
+                    startOffsetB = 0.0;
+                    dropAnchorB = duration;
+                    entryReasonB = $"Clean vocal-free intro @0.0s (vocals @{firstLyricB:F1}s)";
+                    LastPatternBeats = 8;
+                }
+                else
+                {
+                    double desiredDelta = ctx.TargetEnergy - ctx.CurrentEnergy;
+                    startOffsetB = FindBestSpectralEntry(current, next, exitAnchorA, duration, desiredDelta, out int beatsUsed);
+                    dropAnchorB = startOffsetB;
+                    entryReasonB = $"Groove-matched entry @{startOffsetB:F1}s";
+                    LastPatternBeats = beatsUsed;
+                }
             }
 
-            // 4. Compute StartOffsetA so the transition FINISHES right at exitAnchorA (or avoids vocal-on-vocal clash!)
-            double startOffsetA = Math.Max(0.0, exitAnchorA - duration);
+            // 4. Detect beatless / sparse intro on Track B (e.g. guitar or strings with low bass)
+            bool beatlessIntroB = IsBeatlessWindow(next, startOffsetB, startOffsetB + duration);
+            if (beatlessIntroB && style != "VocalImmediateCut")
+            {
+                style = "BeatlessDrop";
+            }
 
-            // Vocal-clash protection: check if B already has vocals during the overlap while A ALSO has dense vocals.
-            // If both tracks sing/rap simultaneously for >2.5s, tighten the vocal handoff!
-            double vocalOverlap = ComputeVocalClashSeconds(current.Lyrics, startOffsetA, exitAnchorA, next.Lyrics, startOffsetB, startOffsetB + duration);
-            bool tightVocalHandoff = vocalOverlap > 2.0 && !harmonicMerge;
+            // 5. Compute StartOffsetA and Phase-Lock BOTH StartOffsetA and StartOffsetB onto their exact Beat-Grids!
+            double rawStartOffsetA = style == "VocalImmediateCut"
+                ? Math.Max(0.0, exitAnchorA - 0.15)
+                : Math.Max(0.0, exitAnchorA - duration);
+
+            double startOffsetA = SnapToBeatGrid(rawStartOffsetA, current.FirstBeatSeconds, current.FirstDownbeatSeconds, current.Bpm, preferDownbeat: true);
+            if (style != "VocalImmediateCut" && startOffsetB > 0.5)
+            {
+                startOffsetB = SnapToBeatGrid(startOffsetB, next.FirstBeatSeconds, next.FirstDownbeatSeconds, next.Bpm, preferDownbeat: true);
+            }
+            // Keep duration an exact multiple of Track A's beats/bars when beatmatching so the bass-swap lands on a downbeat!
+            if (style != "VocalImmediateCut" && current.Bpm > 30)
+            {
+                double barLenA = (60.0 / current.Bpm) * 4.0;
+                int bars = Math.Max(2, (int)Math.Round(duration / barLenA));
+                // Prefer even bar counts (2, 4, 6, 8) for natural 4/4 phrasing
+                if (bars > 2 && bars % 2 == 1) bars++;
+                duration = Math.Clamp(bars * barLenA, 3.2, 16.0);
+                exitAnchorA = startOffsetA + duration;
+            }
+
+            // Check remaining vocal clash in the actual overlap window
+            double vocalOverlap = ComputeVocalClashSeconds(current.Lyrics, startOffsetA, startOffsetA + duration, next.Lyrics, startOffsetB, startOffsetB + duration);
+            bool tightVocalHandoff = vocalOverlap > 1.5 && style != "VocalImmediateCut";
+
+            // Compute tempo match ratio (keep B phase-locked to A during the blend when within ±12%!)
+            float lockedTempoB = 100f;
+            bool isBeatmatched = false;
+            if (!beatlessIntroB && style != "VocalImmediateCut" && current.Bpm > 30 && next.Bpm > 30)
+            {
+                float r1 = current.Bpm / next.Bpm;
+                float rHalf = (current.Bpm * 2f) / next.Bpm;
+                float rDouble = (current.Bpm * 0.5f) / next.Bpm;
+
+                float bpmRatio = r1;
+                if (Math.Abs(rHalf - 1f) < Math.Abs(bpmRatio - 1f)) bpmRatio = rHalf;
+                if (Math.Abs(rDouble - 1f) < Math.Abs(bpmRatio - 1f)) bpmRatio = rDouble;
+
+                if (bpmRatio >= 0.88f && bpmRatio <= 1.12f)
+                {
+                    lockedTempoB = Math.Clamp(bpmRatio, 0.90f, 1.10f) * 100f;
+                    isBeatmatched = true;
+                }
+            }
 
             double entryPos = next.Duration.TotalSeconds > 0
                 ? startOffsetB / next.Duration.TotalSeconds
@@ -134,7 +234,9 @@ namespace AIDJ.Core.Services
                 ExitReasonA = exitReasonA,
                 StartOffsetB = startOffsetB,
                 DropAnchorB = dropAnchorB,
-                EntryReasonB = entryReasonB
+                EntryReasonB = entryReasonB,
+                Style = style,
+                UseEchoOutA = useEchoOutA
             };
 
             LastDebug = new DebugInfo
@@ -153,9 +255,8 @@ namespace AIDJ.Core.Services
                 DesiredEnergyDelta = ctx.TargetEnergy - ctx.CurrentEnergy
             };
 
-            // 5. Build Equal-Power Volume, Filter & Tempo curves
-            // Equal-power (cos/sin) keeps total perceived loudness constant at 100% throughout the transition (never "dips under")!
-            int steps = Math.Max(8, (int)(duration * 15));
+            // 6. Build 3-Band DJ EQ Swap + Equal-Power Volume + Phase-Locked Tempo curves
+            int steps = Math.Max(12, (int)(duration * 20));
             for (int i = 0; i <= steps; i++)
             {
                 double t = i * (duration / steps);
@@ -163,61 +264,88 @@ namespace AIDJ.Core.Services
 
                 float volA;
                 float volB;
+                float lowA = 0f;
+                float midA = 0f;
+                float lowB = 0f;
+                float midB = 0f;
+                float cutoffA = 30f;
+                float cutoffB = 18000f;
 
-                if (harmonicMerge)
+                if (style == "VocalImmediateCut")
                 {
-                    // Smooth equal-power harmonic blend
+                    // Crisp DJ drop-cut: B drops in immediately at full clarity, A fades cleanly out over 1-2 beats
                     volA = (float)Math.Cos(progress * Math.PI * 0.5);
-                    volB = (float)Math.Sin(progress * Math.PI * 0.5);
+                    volB = (float)Math.Min(1.0, 0.85 + 0.15 * (progress / 0.15));
+                    lowA = -24f * (float)Math.Min(1.0, progress * 3.0);
+                    midA = -10f * (float)progress;
                 }
-                else if (tightVocalHandoff)
+                else if (style == "BeatlessDrop")
                 {
-                    // Keep A strong during B's instrumental pickup (0..65%), then crisp DJ slam/swap right before B's vocal/drop hits!
-                    if (progress < 0.65)
-                    {
-                        double p1 = progress / 0.65;
-                        volA = (float)(1.0 - 0.15 * p1);
-                        volB = (float)(0.55 * p1);
-                    }
-                    else
-                    {
-                        double p2 = (progress - 0.65) / 0.35;
-                        volA = (float)(0.85 * Math.Cos(p2 * Math.PI * 0.5));
-                        volB = (float)(0.55 + 0.45 * Math.Sin(p2 * Math.PI * 0.5));
-                    }
+                    // Track B is a sparse/melodic intro (strings/guitar): bring B up early so it's audible before A exits
+                    volA = (float)Math.Cos(progress * Math.PI * 0.5);
+                    volB = (float)Math.Min(1.0, 0.35 + 0.65 * Math.Sin(progress * Math.PI * 0.5));
+                    lowA = progress < 0.35 ? 0f : -22f * (float)((progress - 0.35) / 0.65);
+                    midA = progress < 0.50 ? 0f : -6f * (float)((progress - 0.50) / 0.50);
                 }
                 else
                 {
-                    // Equal-power DJ crossfade: A holds body while B sneaks in, B reaches 1.0 right at dropAnchorB / exitAnchorA!
-                    volA = (float)Math.Cos(progress * Math.PI * 0.5);
-                    volB = (float)Math.Sin(progress * Math.PI * 0.5);
+                    // True Club DJ 3-Band EQ Bass-Swap Blend!
+                    // 0%..45%: A owns the bass (0dB), B enters with bass killed (-24dB) and subtle mid carve (-4dB)
+                    // 45%..55%: Crisp BASS SWAP on the midpoint downbeat! (A bass -> -24dB, B bass -> 0dB)
+                    // 55%..100%: B owns the groove at 100%, A's mids & volume glide cleanly out!
+                    if (progress < 0.45)
+                    {
+                        double p = progress / 0.45;
+                        volA = 1.0f;
+                        volB = (float)(0.25 + 0.65 * p);
+                        lowA = 0f;
+                        midA = 0f;
+                        lowB = -24f;
+                        midB = (float)(-5.0 + 3.0 * p);
+                    }
+                    else if (progress < 0.55)
+                    {
+                        double p = (progress - 0.45) / 0.10;
+                        volA = (float)(1.0 - 0.10 * p);
+                        volB = (float)(0.90 + 0.10 * p);
+                        lowA = (float)(-24.0 * p);
+                        lowB = (float)(-24.0 * (1.0 - p));
+                        midA = (float)(-3.0 * p);
+                        midB = (float)(-2.0 * (1.0 - p));
+                    }
+                    else
+                    {
+                        double p = (progress - 0.55) / 0.45;
+                        volA = (float)(0.90 * Math.Cos(p * Math.PI * 0.5));
+                        volB = 1.0f;
+                        lowA = -24f;
+                        lowB = 0f;
+                        midA = (float)(-3.0 - 7.0 * p);
+                        midB = 0f;
+                    }
+
+                    if (tightVocalHandoff && progress >= 0.55)
+                    {
+                        // Extra mid carve on A if both tracks have active vocals
+                        midA -= 4f;
+                    }
                 }
 
-                // Bass-swap EQ filtering:
-                // A keeps its bass for the first 40% of the mix so energy never drops, then sweeps HighPass up (40 -> 2400 Hz)
-                float hpProgress = progress < 0.35 ? 0f : (float)((progress - 0.35) / 0.65);
-                float cutoffA = 35f + hpProgress * 2400f;
-
-                // B starts warm/clear (2200 Hz, NOT muffled 600 Hz!) and opens completely to 18 kHz right before the drop!
-                float cutoffB = 2200f + (float)(Math.Min(1.0, progress * 1.2) * 15800f);
-
-                // Gentle, bounded tempo glide (±8% max)
-                float bpmRatio = 1f;
-                if (current.Bpm > 0 && next.Bpm > 0)
+                // Keep B 100% phase-locked to A's BPM while both drums are playing (0..80%),
+                // then smoothly glide B back to 100% native BPM during the final 20% after A is faded out!
+                float tempoB = 100f;
+                if (isBeatmatched)
                 {
-                    float r1 = current.Bpm / next.Bpm;
-                    float rHalf = (current.Bpm * 2f) / next.Bpm;
-                    float rDouble = (current.Bpm * 0.5f) / next.Bpm;
-
-                    bpmRatio = r1;
-                    if (Math.Abs(rHalf - 1f) < Math.Abs(bpmRatio - 1f)) bpmRatio = rHalf;
-                    if (Math.Abs(rDouble - 1f) < Math.Abs(bpmRatio - 1f)) bpmRatio = rDouble;
-
-                    bpmRatio = Math.Clamp(bpmRatio, 0.92f, 1.08f);
+                    if (progress < 0.80)
+                    {
+                        tempoB = lockedTempoB;
+                    }
+                    else
+                    {
+                        double tp = (progress - 0.80) / 0.20;
+                        tempoB = lockedTempoB + (float)(tp * (100f - lockedTempoB));
+                    }
                 }
-
-                float startTempoB = bpmRatio * 100f;
-                float tempoB = startTempoB + (float)(progress * (100f - startTempoB));
 
                 spec.Points.Add(new TransitionPoint
                 {
@@ -226,11 +354,107 @@ namespace AIDJ.Core.Services
                     VolumeB = volB,
                     FilterCutoffA = cutoffA,
                     FilterCutoffB = cutoffB,
+                    LowGainDbA = lowA,
+                    MidGainDbA = midA,
+                    LowGainDbB = lowB,
+                    MidGainDbB = midB,
                     TempoPercentB = tempoB
                 });
             }
 
             return spec;
+        }
+
+        private static double SnapToBeatGrid(double rawTime, double firstBeat, double firstDownbeat, float bpm, bool preferDownbeat)
+        {
+            if (bpm <= 30f || rawTime <= 0.0)
+                return Math.Max(0.0, rawTime);
+
+            double beatLen = 60.0 / bpm;
+            double gridStep = preferDownbeat ? beatLen * 4.0 : beatLen;
+            double origin = preferDownbeat ? firstDownbeat : firstBeat;
+
+            double n = Math.Round((rawTime - origin) / gridStep);
+            double snapped = origin + n * gridStep;
+
+            // If snapping to a 4-beat bar moves too far (> 1.5s), snap to nearest single beat instead
+            if (preferDownbeat && Math.Abs(snapped - rawTime) > Math.Min(1.5, beatLen * 1.5))
+            {
+                double nb = Math.Round((rawTime - firstBeat) / beatLen);
+                snapped = firstBeat + nb * beatLen;
+            }
+
+            return Math.Max(0.0, Math.Round(snapped, 4));
+        }
+
+        /// <summary>
+        /// Refines Track A's exit anchor so we never chop a vocal line mid-word or start a new vocal sentence
+        /// right at the tail of the transition (e.g. Rihanna's "Baby, you got me" 1s before exit).
+        /// </summary>
+        private static double RefineExitAnchorA(double rawExit, List<LyricLine> lyrics)
+        {
+            if (lyrics == null || lyrics.Count == 0)
+                return rawExit;
+
+            // 1. If a brand-new lyric line starts within the last 1.8s before rawExit, pull exit back BEFORE it starts
+            var trailingStart = lyrics.FirstOrDefault(l => l.Start >= rawExit - 1.8 && l.Start < rawExit - 0.1);
+            if (trailingStart != null)
+            {
+                return Math.Max(0.0, trailingStart.Start - 0.15);
+            }
+
+            // 2. If a lyric line is still actively finishing across rawExit, let it finish cleanly (+0.35s breath)
+            var activeLine = lyrics.FirstOrDefault(l => l.Start < rawExit - 0.3 && l.End > rawExit - 0.15 && l.End <= rawExit + 1.5);
+            if (activeLine != null)
+            {
+                return activeLine.End + 0.35;
+            }
+
+            return rawExit;
+        }
+
+        private static double GetFirstLyricStart(List<LyricLine> lyrics)
+        {
+            if (lyrics == null || lyrics.Count == 0)
+                return -1.0;
+            return lyrics.OrderBy(l => l.Start).First().Start;
+        }
+
+        private static double ComputeActiveVocalSeconds(List<LyricLine> lyrics, double start, double end)
+        {
+            if (lyrics == null || lyrics.Count == 0 || end <= start)
+                return 0.0;
+
+            double total = 0.0;
+            double step = 0.2;
+            for (double t = start; t < end; t += step)
+            {
+                if (lyrics.Any(l => t >= l.Start && t <= l.End))
+                    total += step;
+            }
+            return total;
+        }
+
+        /// <summary>
+        /// Detects whether a window of a track is beatless/sparse (e.g. ambient strings or solo guitar intro)
+        /// by comparing its average bass energy against the track's overall median/mean bass energy.
+        /// </summary>
+        private static bool IsBeatlessWindow(TrackData track, double start, double end)
+        {
+            var map = track?.SpectralMap;
+            if (map == null || map.Count == 0 || end <= start)
+                return false;
+
+            float overallBass = map.Average(f => f[0]);
+            if (overallBass <= 1e-5f)
+                return false;
+
+            var windowFrames = map.Where(f => f[3] >= start && f[3] <= end).ToList();
+            if (windowFrames.Count == 0)
+                return false;
+
+            float windowBass = windowFrames.Average(f => f[0]);
+            return windowBass < overallBass * 0.42f;
         }
 
         private static MixCandidatePoint ChooseStructuralExit(TrackData current)

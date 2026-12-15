@@ -17,20 +17,24 @@ namespace AIDJ
         static async Task Main(string[] args)
         {
             bool simulate = args != null && args.Any(a => a.Equals("--simulate", StringComparison.OrdinalIgnoreCase));
+            bool renderTransitions = args != null && args.Any(a => a.Equals("--render-transitions", StringComparison.OrdinalIgnoreCase));
+            bool headless = simulate || renderTransitions;
             var pathArgs = args?.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToArray() ?? Array.Empty<string>();
 
-            if (!simulate && !Console.IsOutputRedirected)
+            if (!headless && !Console.IsOutputRedirected)
             {
                 Console.Clear();
             }
-            Console.WriteLine(simulate
-                ? "--- AI DJ SIMULATION (Dry-Run Transition Audit) ---"
-                : "--- AI DJ CONSOLE (Spectral Sync Mode) ---");
+            Console.WriteLine(renderTransitions
+                ? "--- AI DJ OFFLINE TRANSITION RENDERER (WAV Export) ---"
+                : simulate
+                    ? "--- AI DJ SIMULATION (Dry-Run Transition Audit) ---"
+                    : "--- AI DJ CONSOLE (Spectral Sync Mode) ---");
 
             // Cross-platform native BASS / BASS_FX library resolver (Linux, macOS, Windows)
             NativeBassResolver.Register();
 
-            int bassDevice = simulate ? 0 : -1; // 0 = No Sound device for headless simulation
+            int bassDevice = headless ? 0 : -1; // 0 = No Sound device for headless simulation/rendering
             if (!Bass.Init(bassDevice, 44100, DeviceInitFlags.Default))
             {
                 Console.WriteLine($"Bass Init Failed: {Bass.LastError}");
@@ -55,9 +59,12 @@ namespace AIDJ
                     return;
                 }
 
-                if (simulate)
+                if (headless)
                 {
-                    RunSimulation(library);
+                    string renderDir = renderTransitions
+                        ? Path.Combine(Path.GetDirectoryName(libraryPath) ?? Directory.GetCurrentDirectory(), "RenderedTransitions")
+                        : null;
+                    RunSimulation(library, renderDir);
                     return;
                 }
 
@@ -131,7 +138,7 @@ namespace AIDJ
             }
         }
 
-        private static void RunSimulation(List<TrackData> library)
+        private static void RunSimulation(List<TrackData> library, string renderOutputDir = null)
         {
             Console.WriteLine($"\n================ LIBRARY ANALYSIS ({library.Count} tracks) ================");
             foreach (var t in library.OrderBy(x => x.Bpm))
@@ -159,6 +166,15 @@ namespace AIDJ
                 }
             }
 
+            if (!string.IsNullOrEmpty(renderOutputDir))
+            {
+                Directory.CreateDirectory(renderOutputDir);
+                foreach (var oldWav in Directory.GetFiles(renderOutputDir, "*.wav"))
+                {
+                    try { File.Delete(oldWav); } catch { }
+                }
+            }
+
             Console.WriteLine("\n================ SIMULATED DJ SET & TRANSITIONS ================");
             var remaining = new List<TrackData>(library);
             var current = remaining.OrderBy(t => t.Bpm).First();
@@ -166,6 +182,9 @@ namespace AIDJ
             var ctx = new DjContext();
 
             int step = 1;
+            int totalTransitions = 0;
+            int smoothTransitions = 0;
+            var gapSuggestions = new List<string>();
             while (remaining.Count > 0)
             {
                 ctx.TargetEnergy = current.Energy;
@@ -191,7 +210,7 @@ namespace AIDJ
                 float tempoEnd = spec.Points.LastOrDefault()?.TempoPercentB ?? 0f;
 
                 var vocalsA = current.Lyrics?
-                    .Where(l => l.End > spec.StartOffsetA && l.Start < spec.ExitAnchorA)
+                    .Where(l => l.End > spec.StartOffsetA && l.Start < spec.StartOffsetA + spec.DurationSeconds)
                     .ToList() ?? new List<LyricLine>();
                 var vocalsB = next.Lyrics?
                     .Where(l => l.End > spec.StartOffsetB && l.Start < spec.StartOffsetB + spec.DurationSeconds)
@@ -200,19 +219,78 @@ namespace AIDJ
                 Console.WriteLine($"\n--- Transition #{step}: {current.Title}  -->  {next.Title} ---");
                 Console.WriteLine($"  BPM: {current.Bpm:F1} -> {next.Bpm:F1} (effDiff={effBpmDiff:F1}, TempoB: {tempoStart:+0.0;-0.0;0.0}% -> {tempoEnd:+0.0;-0.0;0.0}%)");
                 Console.WriteLine($"  Key: {current.Key ?? "?"} -> {next.Key ?? "?"} (HarmonicNeighbor={harmonic}, HarmonicMerge={dbg?.HarmonicMerge}) | Energy: {current.Energy:F2} -> {next.Energy:F2}");
-                Console.WriteLine($"  Duration: {spec.DurationSeconds:F2}s");
+                Console.WriteLine($"  Style: {spec.Style} | Duration: {spec.DurationSeconds:F2}s | EchoOutA: {spec.UseEchoOutA}");
                 Console.WriteLine($"  Track A (Out): StartOffsetA={spec.StartOffsetA:F2}s -> ExitAnchorA={spec.ExitAnchorA:F2}s / {current.Duration.TotalSeconds:F1}s ({spec.ExitReasonA})");
                 Console.WriteLine($"  Track B (In):  StartOffsetB={spec.StartOffsetB:F2}s -> DropAnchorB={spec.DropAnchorB:F2}s / {next.Duration.TotalSeconds:F1}s ({spec.EntryReasonB})");
+                Console.WriteLine($"  BeatGrid:      A(beat1={current.FirstBeatSeconds:F3}s, bar1={current.FirstDownbeatSeconds:F3}s) | B(beat1={next.FirstBeatSeconds:F3}s, bar1={next.FirstDownbeatSeconds:F3}s)");
                 Console.WriteLine($"  Vocals during overlap: A={vocalsA.Count} lines, B={vocalsB.Count} lines {(vocalsA.Count > 0 && vocalsB.Count > 0 ? "⚠️ POTENTIAL VOCAL CLASH" : "✅ CLEAN")}");
+
+                totalTransitions++;
+                bool bpmGap = effBpmDiff > 12.0f;
+                bool keyGap = !harmonic;
+                if (!bpmGap && !keyGap)
+                    smoothTransitions++;
+                if (bpmGap)
+                {
+                    float targetBpm = (current.Bpm + next.Bpm) * 0.5f;
+                    string msg = $"BPM GAP ({current.Bpm:F0} -> {next.Bpm:F0} BPM mellem '{current.Title}' og '{next.Title}'): Tilføj bridge-track på ~{targetBpm:F0} BPM";
+                    Console.WriteLine($"  ⚠️ {msg}");
+                    gapSuggestions.Add(msg);
+                }
+                if (keyGap)
+                {
+                    string msg = $"KEY GAP ({current.Key ?? "?"} -> {next.Key ?? "?"} mellem '{current.Title}' og '{next.Title}'): Mangler harmonisk bridge-track";
+                    Console.WriteLine($"  ⚠️ {msg}");
+                    if (!bpmGap) gapSuggestions.Add(msg);
+                }
                 if (vocalsA.Count > 0)
                     Console.WriteLine($"    A vocals: " + string.Join(" / ", vocalsA.Take(3).Select(l => $"[{l.Start:F1}-{l.End:F1}s] \"{l.Text}\"")));
                 if (vocalsB.Count > 0)
                     Console.WriteLine($"    B vocals: " + string.Join(" / ", vocalsB.Take(3).Select(l => $"[{l.Start:F1}-{l.End:F1}s] \"{l.Text}\"")));
 
+                if (!string.IsNullOrEmpty(renderOutputDir))
+                {
+                    string safeA = SanitizeFileName(current.Title);
+                    string safeB = SanitizeFileName(next.Title);
+                    string wavPath = Path.Combine(renderOutputDir, $"{step:D2}_{safeA}_to_{safeB}.wav");
+                    bool ok = TransitionRenderer.RenderToWav(current, next, spec, wavPath, leadInSec: 4.0, leadOutSec: 4.0);
+                    Console.WriteLine(ok
+                        ? $"  🎵 Rendered WAV: {wavPath}"
+                        : $"  ❌ Failed to render WAV: {wavPath}");
+                }
+
                 remaining.Remove(next);
                 current = next;
                 step++;
             }
+
+            Console.WriteLine("\n================ LIBRARY HEALTH & BRIDGE-TRACK ADVISOR ================");
+            double mixabilityPct = totalTransitions > 0 ? (100.0 * smoothTransitions / totalTransitions) : 0.0;
+            Console.WriteLine($"  Tracks: {library.Count} | Smooth harmonic+BPM transitions: {smoothTransitions}/{totalTransitions} ({mixabilityPct:F0}%)");
+            if (library.Count < 10)
+            {
+                Console.WriteLine($"  ⚠️ SHORT LIBRARY: Kun {library.Count} tracks — tilføj flere sange for bedre mix-valg sidst i sættet.");
+            }
+            if (gapSuggestions.Count == 0)
+            {
+                Console.WriteLine("  ✅ Ingen større BPM- eller Key-huller fundet i dette sæt!");
+            }
+            else
+            {
+                Console.WriteLine("  Anbefalede bridge-tracks at tilføje:");
+                foreach (var s in gapSuggestions.Take(5))
+                    Console.WriteLine($"   - {s}");
+            }
+        }
+
+        private static string SanitizeFileName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return "track";
+            var invalid = Path.GetInvalidFileNameChars();
+            var cleaned = new string(name.Select(c => invalid.Contains(c) || c == ' ' || c == '|' ? '_' : c).ToArray());
+            while (cleaned.Contains("__")) cleaned = cleaned.Replace("__", "_");
+            cleaned = cleaned.Trim('_');
+            return cleaned.Length > 28 ? cleaned.Substring(0, 28) : cleaned;
         }
 
         private static string ResolveLibraryPath(string[] args)

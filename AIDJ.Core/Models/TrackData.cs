@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 
 public class TrackData
@@ -7,6 +7,8 @@ public class TrackData
     public string Artist { get; set; }
     public string Path { get; set; }
     public float Bpm { get; set; }
+    public double FirstBeatSeconds { get; set; }
+    public double FirstDownbeatSeconds { get; set; }
     public TimeSpan Duration { get; set; }
     public float Energy { get; set; }
     public double MixInPoint { get; set; }

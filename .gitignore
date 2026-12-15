@@ -11,6 +11,8 @@
 *.sln.docstates
 *.env
 *.mp3
+*.wav
+RenderedTransitions/
 .DS_Store
 .idea/
 

@@ -52,7 +52,7 @@ namespace AIDJ.Core.Services
                 container = null;
             }
 
-            if (container == null || container.Map == null || container.SchemaVersion < 2 || container.Sections == null || container.Sections.Count == 0)
+            if (container == null || container.Map == null || container.SchemaVersion < 3 || container.Sections == null || container.Sections.Count == 0)
             {
                 GenerateFullAnalysis(filePath, artist, title, durationSecs, container);
                 container = JsonSerializer.Deserialize<AnalysisContainer>(File.ReadAllText(mapPath));
@@ -91,6 +91,8 @@ namespace AIDJ.Core.Services
                 Title = title,
                 Artist = artist,
                 Bpm = container.Bpm,
+                FirstBeatSeconds = container.FirstBeatSeconds,
+                FirstDownbeatSeconds = container.FirstDownbeatSeconds,
                 Key = container.Key,
                 Path = filePath,
                 Duration = TimeSpan.FromSeconds(durationSecs),
@@ -182,21 +184,32 @@ namespace AIDJ.Core.Services
                 Bass.StreamFree(decodeStream);
             }
 
+            // 2. Præcis Onset/Autocorrelation BPM + Beat-Grid (fanger 1-slaget og undgår BassFx 4/3-fejl)
+            var beatGrid = BeatGridAnalyzer.Analyze(filePath, fallbackBpm: bpm);
+            if (beatGrid.Bpm > 30f)
+            {
+                bpm = beatGrid.Bpm;
+            }
+
             double effectiveDuration = (spectralMap != null && spectralMap.Count > 0)
                 ? spectralMap.Last()[3]
                 : durationSeconds;
 
-            // Hent & synkronisér lyrics (LRCLIB + offset alignment + lokal Whisper AI fallback)
-            var lyrics = _lyricsService.ExtractAndSyncLyrics(filePath, artist, title, effectiveDuration, spectralMap);
+            // Genbrug eksisterende lyrics ved SchemaVersion-opgradering så Whisper ikke behøver køre igen
+            var lyrics = (existing?.Lyrics != null && existing.Lyrics.Count > 0)
+                ? existing.Lyrics
+                : _lyricsService.ExtractAndSyncLyrics(filePath, artist, title, effectiveDuration, spectralMap);
 
             // Rekonstruér hele sangens struktur (Intro, Chorus, Verse, Breakdown, Outro) + DJ Entry/Exit punkter
             var (sections, entries, exits) = TrackStructureAnalyzer.AnalyzeStructure(spectralMap, bpm, effectiveDuration, lyrics);
 
             var container = new AnalysisContainer
             {
-                SchemaVersion = 2,
+                SchemaVersion = 3,
                 Key = detectedKey,
                 Bpm = bpm,
+                FirstBeatSeconds = beatGrid.FirstBeatSeconds,
+                FirstDownbeatSeconds = beatGrid.FirstDownbeatSeconds,
                 Map = spectralMap,
                 Lyrics = lyrics,
                 Sections = sections,
