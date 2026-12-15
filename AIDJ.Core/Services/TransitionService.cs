@@ -94,10 +94,11 @@ namespace AIDJ.Core.Services
                 Bass.ChannelSetPosition(incomingHandle, bytesB);
             }
 
-            // Set initial volumes
+            // Set initial volumes & tempo on incoming track B
             var first = spec.Points[0];
             Bass.ChannelSetAttribute(outgoingHandle, ChannelAttribute.Volume, first.VolumeA);
             Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Volume, first.VolumeB);
+            Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Tempo, first.TempoPercentB - 100f);
 
             // Set up simple high/low-pass filters for A and B
             int fxA = Bass.ChannelSetFX(outgoingHandle, EffectType.BQF, 1);
@@ -143,7 +144,7 @@ namespace AIDJ.Core.Services
                 Bass.FXSetParameters(fxA, filterA);
                 Bass.FXSetParameters(fxB, filterB);
 
-                // Tempo på B (samme semantik som eksisterende tempo-brug)
+                // Tempo på B (glider jævnt fra A-tilpasset tempo tilbage til 0% = naturlig hastighed)
                 float tempoDelta = p.TempoPercentB - 100f;
                 Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Tempo, tempoDelta);
 
@@ -152,6 +153,12 @@ namespace AIDJ.Core.Services
 
                 lastTime = p.TimeSeconds;
             }
+
+            // Fjern low-pass filteret på B og sæt tempo til præcis 0% så B spiller rent videre
+            if (fxB != 0)
+                Bass.ChannelRemoveFX(incomingHandle, fxB);
+            Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Tempo, 0f);
+            Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Volume, 1f);
 
             // Finish: fade A completely out and let B continue
             Bass.ChannelSetAttribute(outgoingHandle, ChannelAttribute.Volume, 0);

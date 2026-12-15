@@ -10,147 +10,256 @@ namespace AIDJ.Core.Services
 {
     public class TrackAnalysisService
     {
+        private readonly LyricsService _lyricsService = new LyricsService();
+
         public TrackAnalysisService() { }
 
         public TrackData AnalyzeTrack(string filePath)
         {
             string mapPath = filePath + ".json";
+            string title = Path.GetFileNameWithoutExtension(filePath);
+            string artist = "";
+            double durationSecs = 0.0;
 
-            // 1. Hvis JSON ikke findes (eller er gammelt format), kør fuld analyse
-            if (!File.Exists(mapPath))
-            {
-                GenerateFullAnalysis(filePath);
-            }
-
-            // 2. Læs den samlede analyse fra JSON
-            string json = File.ReadAllText(mapPath);
-            AnalysisContainer container;
             try
             {
-                container = JsonSerializer.Deserialize<AnalysisContainer>(json);
+                var tfile = TagLib.File.Create(filePath);
+                if (!string.IsNullOrWhiteSpace(tfile.Tag.Title))
+                    title = tfile.Tag.Title;
+                artist = tfile.Tag.FirstPerformer ?? "";
+                durationSecs = tfile.Properties.Duration.TotalSeconds;
             }
             catch
             {
-                // Hvis JSON er i det gamle format (kun en liste), sletter vi og genanalyserer
-                GenerateFullAnalysis(filePath);
+                // Raw ADTS AAC files saved with .mp3 extension fail TagLib's strict MPEG sync parser;
+                // fall back to filename + exact BASS stream duration below!
+            }
+
+            // 1. Hvis JSON ikke findes, kør fuld analyse
+            if (!File.Exists(mapPath))
+            {
+                GenerateFullAnalysis(filePath, artist, title, durationSecs);
+            }
+
+            // 2. Læs den samlede analyse fra JSON (opgrader automatisk hvis gammelt SchemaVersion < 2)
+            AnalysisContainer container = null;
+            try
+            {
+                container = JsonSerializer.Deserialize<AnalysisContainer>(File.ReadAllText(mapPath));
+            }
+            catch
+            {
+                container = null;
+            }
+
+            if (container == null || container.Map == null || container.SchemaVersion < 2 || container.Sections == null || container.Sections.Count == 0)
+            {
+                GenerateFullAnalysis(filePath, artist, title, durationSecs, container);
                 container = JsonSerializer.Deserialize<AnalysisContainer>(File.ReadAllText(mapPath));
             }
 
-            // 3. Metadata Analysis via TagLib
-            var tfile = TagLib.File.Create(filePath);
-            var title = tfile.Tag.Title ?? Path.GetFileName(filePath);
-
-            // Simple energy measurement: average sum of bass/mid/high over the whole track
+            // Simple energy measurement: average sum of bass/mid/high over the active body
             float energy = 0f;
             if (container.Map != null && container.Map.Count > 0)
             {
                 energy = container.Map.Average(f => f[0] + f[1] + f[2]);
                 if (energy < 0f) energy = 0f;
-                if (energy > 1f) energy = 1f; // clamp to [0,1] for scoring
+                if (energy > 1f) energy = 1f;
             }
 
-            double mixIn = FindMixInPointBeatAware(container.Map, container.Bpm);
-            double mixOut = FindMixOutPointBeatAware(container.Map, container.Bpm, tfile.Properties.Duration.TotalSeconds);
+            // Brug altid BASS's faktiske dekodede tidslinje som sandhed for varighed (TagLib gætter forkert på rå ADTS AAC-filer!)
+            if (container.Map != null && container.Map.Count > 0)
+            {
+                double decodedDuration = container.Map.Last()[3];
+                if (durationSecs <= 0 || Math.Abs(durationSecs - decodedDuration) > 3.0)
+                {
+                    durationSecs = decodedDuration;
+                }
+            }
+
+            // Brug strukturelle DJ Entry/Exit-punkter som primær MixIn / MixOut (med beat-aware fallback)
+            double mixIn = container.EntryCandidates != null && container.EntryCandidates.Count > 0
+                ? container.EntryCandidates[0].Time
+                : FindMixInPointBeatAware(container.Map, container.Bpm);
+
+            double mixOut = container.ExitCandidates != null && container.ExitCandidates.Count > 0
+                ? container.ExitCandidates[0].Time
+                : FindMixOutPointBeatAware(container.Map, container.Bpm, durationSecs);
 
             return new TrackData
             {
                 Title = title,
+                Artist = artist,
                 Bpm = container.Bpm,
                 Key = container.Key,
                 Path = filePath,
-                Duration = tfile.Properties.Duration,
+                Duration = TimeSpan.FromSeconds(durationSecs),
                 Energy = energy,
                 SpectralMap = container.Map,
                 MixInPoint = mixIn,
-                MixOutPoint = mixOut
+                MixOutPoint = mixOut,
+                Lyrics = container.Lyrics ?? new List<LyricLine>(),
+                Sections = container.Sections ?? new List<TrackSection>(),
+                ExitCandidates = container.ExitCandidates ?? new List<MixCandidatePoint>(),
+                EntryCandidates = container.EntryCandidates ?? new List<MixCandidatePoint>()
             };
         }
 
-        private void GenerateFullAnalysis(string filePath)
+        private void GenerateFullAnalysis(string filePath, string artist, string title, double durationSeconds, AnalysisContainer existing = null)
         {
             string mapPath = filePath + ".json";
 
-            // Brug Decode flag for lynhurtig analyse
-            int decodeStream = Bass.CreateStream(filePath, 0, 0, BassFlags.Decode);
-            if (decodeStream == 0) return;
+            List<float[]> spectralMap = existing?.Map;
+            float bpm = existing?.Bpm ?? 0f;
+            string detectedKey = existing?.Key;
 
-            // Find BPM med det samme
-            float bpm = (float)BassFx.BPMDecodeGet(decodeStream, 0, 15, 0, 0, null, IntPtr.Zero);
-
-            List<float[]> spectralMap = new();
-            float[] chroma = new float[12];
-            float[] fft = new float[1024]; // Svarer til FFT2048
-
-            double snapshotInterval = 0.1;
-            double nextSnapshotTime = 0.0;
-            double sampleRate = 44100.0; // Standard
-
-            while (Bass.ChannelIsActive(decodeStream) == PlaybackState.Playing)
+            // Kør kun BASS FFT/BPM-dekodning hvis vi ikke allerede har spektralmappet
+            if (spectralMap == null || spectralMap.Count == 0 || bpm <= 0 || string.IsNullOrEmpty(detectedKey))
             {
-                long bytePos = Bass.ChannelGetPosition(decodeStream);
-                double currentSeconds = Bass.ChannelBytes2Seconds(decodeStream, bytePos);
+                int decodeStream = Bass.CreateStream(filePath, 0, 0, BassFlags.Decode);
+                if (decodeStream == 0) return;
 
-                // Træk FFT data
-                if (Bass.ChannelGetData(decodeStream, fft, (int)DataFlags.FFT2048) < 0) break;
+                Bass.ChannelGetInfo(decodeStream, out var channelInfo);
+                double sampleRate = channelInfo.Frequency > 0 ? channelInfo.Frequency : 44100.0;
+                long totalBytes = Bass.ChannelGetLength(decodeStream);
+                double totalSeconds = totalBytes > 0 ? Bass.ChannelBytes2Seconds(decodeStream, totalBytes) : durationSeconds;
 
-                // --- KROMA ANALYSE (Til Key Detection) ---
-                for (int i = 0; i < fft.Length / 2; i++)
+                // Find BPM i sangens krop (20%..80%, op til 60s vindue) så stille intros ikke giver falsk lav BPM
+                double bpmStart = totalSeconds > 40 ? totalSeconds * 0.2 : 0.0;
+                double bpmEnd = totalSeconds > 40 ? Math.Min(totalSeconds * 0.8, bpmStart + 60.0) : Math.Max(15.0, totalSeconds);
+                int minMaxBpm = (180 << 16) | 65; // Min=65, Max=180
+                bpm = (float)BassFx.BPMDecodeGet(decodeStream, bpmStart, bpmEnd, minMaxBpm, BassFlags.Default, null, IntPtr.Zero);
+                if (bpm <= 0)
                 {
-                    float freq = (float)(i * sampleRate / 2048.0);
-                    if (freq < 50 || freq > 4000) continue; // Fokus på musikalsk område
+                    bpm = (float)BassFx.BPMDecodeGet(decodeStream, 0, Math.Max(15.0, totalSeconds * 0.5), 0, BassFlags.Default, null, IntPtr.Zero);
+                }
+                if (bpm > 0 && bpm < 65f) bpm *= 2f;
+                if (bpm > 180f) bpm /= 2f;
 
-                    // Hz til Note Index (0-11)
-                    double note = 12 * Math.Log2(freq / 440.0) + 69;
-                    int noteIndex = (int)Math.Round(note) % 12;
-                    if (noteIndex >= 0) chroma[noteIndex] += fft[i];
+                Bass.ChannelSetPosition(decodeStream, 0);
+
+                spectralMap = new List<float[]>();
+                double[] chroma = new double[12];
+                float[] fft = new float[1024];
+
+                double snapshotInterval = 0.1;
+                double nextSnapshotTime = 0.0;
+
+                while (Bass.ChannelIsActive(decodeStream) == PlaybackState.Playing)
+                {
+                    long bytePos = Bass.ChannelGetPosition(decodeStream);
+                    double currentSeconds = Bass.ChannelBytes2Seconds(decodeStream, bytePos);
+
+                    if (Bass.ChannelGetData(decodeStream, fft, (int)DataFlags.FFT2048) < 0) break;
+
+                    for (int i = 1; i < fft.Length; i++)
+                    {
+                        float freq = (float)(i * sampleRate / 2048.0);
+                        if (freq < 110f || freq > 3500f) continue;
+
+                        double mag = fft[i];
+                        if (mag <= 1e-5) continue;
+
+                        double note = 12.0 * Math.Log2(freq / 440.0) + 69.0;
+                        int noteIndex = ((int)Math.Round(note) % 12 + 12) % 12;
+                        chroma[noteIndex] += mag * Math.Sqrt(freq / 440.0);
+                    }
+
+                    if (currentSeconds >= nextSnapshotTime)
+                    {
+                        float[] dataPoint = new float[4];
+                        dataPoint[0] = fft.Take(10).Average();
+                        dataPoint[1] = fft.Skip(10).Take(100).Average();
+                        dataPoint[2] = fft.Skip(110).Average();
+                        dataPoint[3] = (float)currentSeconds;
+
+                        spectralMap.Add(dataPoint);
+                        nextSnapshotTime += snapshotInterval;
+                    }
                 }
 
-                // --- SPEKTRAL MAP (Til Visualizer & Mix Points) ---
-                if (currentSeconds >= nextSnapshotTime)
-                {
-                    // Til visualisering og mix-punkter bruger vi 3 bånd + tid
-                    float[] dataPoint = new float[4];
-                    dataPoint[0] = fft.Take(10).Average();           // Bass
-                    dataPoint[1] = fft.Skip(10).Take(100).Average(); // Mids
-                    dataPoint[2] = fft.Skip(110).Average();          // Highs
-                    dataPoint[3] = (float)currentSeconds;            // Tid i sekunder
-
-                    spectralMap.Add(dataPoint);
-                    nextSnapshotTime += snapshotInterval;
-                }
+                detectedKey = MapChromaToCamelot(chroma);
+                Bass.StreamFree(decodeStream);
             }
 
-            // Map kromagram til Camelot Key
-            string detectedKey = MapChromaToCamelot(chroma);
+            double effectiveDuration = (spectralMap != null && spectralMap.Count > 0)
+                ? spectralMap.Last()[3]
+                : durationSeconds;
 
-            // Gem alt i containeren
+            // Hent & synkronisér lyrics (LRCLIB + offset alignment + lokal Whisper AI fallback)
+            var lyrics = _lyricsService.ExtractAndSyncLyrics(filePath, artist, title, effectiveDuration, spectralMap);
+
+            // Rekonstruér hele sangens struktur (Intro, Chorus, Verse, Breakdown, Outro) + DJ Entry/Exit punkter
+            var (sections, entries, exits) = TrackStructureAnalyzer.AnalyzeStructure(spectralMap, bpm, effectiveDuration, lyrics);
+
             var container = new AnalysisContainer
             {
+                SchemaVersion = 2,
                 Key = detectedKey,
                 Bpm = bpm,
-                Map = spectralMap
+                Map = spectralMap,
+                Lyrics = lyrics,
+                Sections = sections,
+                EntryCandidates = entries,
+                ExitCandidates = exits
             };
 
             var options = new JsonSerializerOptions { WriteIndented = false };
             File.WriteAllText(mapPath, JsonSerializer.Serialize(container, options));
-
-            Bass.StreamFree(decodeStream);
         }
 
-        private static string MapChromaToCamelot(float[] chroma)
+        private static string MapChromaToCamelot(double[] chroma)
         {
-            int rootNote = Array.IndexOf(chroma, chroma.Max());
+            // Krumhansl-Schmuckler major/minor toneartsprofiler (langt mere præcis end kun grundtone + terts)
+            double[] majorProfile = { 6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88 };
+            double[] minorProfile = { 6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17 };
 
-            // Tjek minor vs major terts
-            float minorThird = chroma[(rootNote + 3) % 12];
-            float majorThird = chroma[(rootNote + 4) % 12];
-            bool isMinor = minorThird > majorThird;
-
-            // Camelot Wheel Mapping (0=C, 1=C#, 2=D...)
             string[] camelotMinor = { "5A", "12A", "7A", "2A", "9A", "4A", "11A", "6A", "1A", "8A", "3A", "10A" };
             string[] camelotMajor = { "8B", "3B", "10B", "5B", "12B", "7B", "2B", "9B", "4B", "11B", "6B", "1B" };
 
-            return isMinor ? camelotMinor[rootNote] : camelotMajor[rootNote];
+            double chromaMean = chroma.Average();
+            double majorMean = majorProfile.Average();
+            double minorMean = minorProfile.Average();
+
+            int bestRoot = 0;
+            bool bestIsMinor = false;
+            double bestCorr = double.NegativeInfinity;
+
+            for (int root = 0; root < 12; root++)
+            {
+                double corrMaj = CorrelateProfile(chroma, chromaMean, majorProfile, majorMean, root);
+                if (corrMaj > bestCorr)
+                {
+                    bestCorr = corrMaj;
+                    bestRoot = root;
+                    bestIsMinor = false;
+                }
+
+                double corrMin = CorrelateProfile(chroma, chromaMean, minorProfile, minorMean, root);
+                if (corrMin > bestCorr)
+                {
+                    bestCorr = corrMin;
+                    bestRoot = root;
+                    bestIsMinor = true;
+                }
+            }
+
+            return bestIsMinor ? camelotMinor[bestRoot] : camelotMajor[bestRoot];
+        }
+
+        private static double CorrelateProfile(double[] chroma, double chromaMean, double[] profile, double profileMean, int root)
+        {
+            double num = 0, denA = 0, denB = 0;
+            for (int i = 0; i < 12; i++)
+            {
+                double c = chroma[(root + i) % 12] - chromaMean;
+                double p = profile[i] - profileMean;
+                num += c * p;
+                denA += c * c;
+                denB += p * p;
+            }
+            double den = Math.Sqrt(denA * denB);
+            return den > 0 ? num / den : 0.0;
         }
 
         /// <summary>
@@ -358,9 +467,18 @@ namespace AIDJ.Core.Services
             return Math.Max(0, trackDurationSeconds - 10.0);
         }
 
+        public static float CalculateEffectiveBpmDiff(float bpm1, float bpm2)
+        {
+            if (bpm1 <= 0 || bpm2 <= 0) return 0f;
+            float d1 = Math.Abs(bpm1 - bpm2);
+            float dHalf = Math.Abs(bpm1 - bpm2 * 0.5f);
+            float dDouble = Math.Abs(bpm1 - bpm2 * 2.0f);
+            return Math.Min(d1, Math.Min(dHalf, dDouble));
+        }
+
         public static float CalculateCompatibility(TrackData current, TrackData next)
         {
-            float bpmDiff = Math.Abs(current.Bpm - next.Bpm);
+            float bpmDiff = CalculateEffectiveBpmDiff(current.Bpm, next.Bpm);
             float bpmScore = Math.Max(0, 1.0f - (bpmDiff / 15.0f));
             float harmonicScore = 0.5f;
 

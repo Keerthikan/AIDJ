@@ -70,7 +70,8 @@ namespace AIDJ
                 {
                     line += " | " +
                             $"Planner[BaseFade={debug.BaseFadeSeconds:F2}s, Preferred={debug.PreferredSeconds:F2}s, Final={debug.FinalDurationSeconds:F2}s, " +
-                            $"HarmonicMerge={debug.HarmonicMerge}, StartA={debug.StartOffsetA:F2}s, StartB={debug.StartOffsetB:F2}s, EntryPosB={debug.EntryPosB:F2}, " +
+                            $"HarmonicMerge={debug.HarmonicMerge}, StartA={debug.StartOffsetA:F2}s, ExitA={debug.ExitAnchorA:F2}s ({debug.ExitReasonA}), " +
+                            $"StartB={debug.StartOffsetB:F2}s, DropB={debug.DropAnchorB:F2}s, EntryPosB={debug.EntryPosB:F2}, " +
                             $"Window={debug.WindowSeconds:F2}s, DesiredΔE={debug.DesiredEnergyDelta:F3}]";
                 }
 

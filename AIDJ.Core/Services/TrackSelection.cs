@@ -19,8 +19,8 @@ namespace AIDJ.Core.Services
             // 1) Harmony + BPM (existing compatibility metric)
             float compat = TrackAnalysisService.CalculateCompatibility(current, next); // 0..1
 
-            // 2) BPM jump: soft penalty, but no hard cut
-            float bpmDiff = Math.Abs(current.Bpm - next.Bpm);
+            // 2) BPM jump: soft penalty (half/double-time aware), but no hard cut
+            float bpmDiff = TrackAnalysisService.CalculateEffectiveBpmDiff(current.Bpm, next.Bpm);
             float bpmScore = Math.Max(0f, 1.0f - bpmDiff / 30.0f); // 0 ved ~30 BPM forskel
 
             // 3) Energy match relative to desired target

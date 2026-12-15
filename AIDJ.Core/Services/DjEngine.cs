@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using ManagedBass;
+using ManagedBass.Fx;
 
 namespace AIDJ.Core.Services
 {
@@ -14,6 +15,9 @@ namespace AIDJ.Core.Services
 
         public TrackData CurrentTrack { get; private set; }
         public TrackData NextTrack { get; private set; }
+        public TrackData LastOutgoingTrack { get; private set; }
+        public TrackData LastIncomingTrack { get; private set; }
+        public TransitionSpec PlannedTransition { get; private set; }
         public int CurrentHandle { get; private set; }
         public int NextHandle { get; private set; }
 
@@ -23,6 +27,21 @@ namespace AIDJ.Core.Services
             _transitionService = transitionService ?? throw new ArgumentNullException(nameof(transitionService));
             _planner = planner ?? throw new ArgumentNullException(nameof(planner));
             _context = new DjContext();
+        }
+
+        private static int CreateTempoCapableStream(string path)
+        {
+            int decodeHandle = Bass.CreateStream(path, 0, 0, BassFlags.Decode);
+            if (decodeHandle == 0)
+                return 0;
+
+            int tempoHandle = BassFx.TempoCreate(decodeHandle, BassFlags.FxFreeSource);
+            if (tempoHandle != 0)
+                return tempoHandle;
+
+            // Fallback hvis TempoCreate fejler på et eksotisk format
+            Bass.StreamFree(decodeHandle);
+            return Bass.CreateStream(path, 0, 0, BassFlags.Default);
         }
 
         /// <summary>
@@ -36,7 +55,7 @@ namespace AIDJ.Core.Services
             CurrentTrack = _library.OrderBy(t => t.Bpm).First();
             _library.Remove(CurrentTrack);
 
-            CurrentHandle = Bass.CreateStream(CurrentTrack.Path, 0, 0, BassFlags.Default);
+            CurrentHandle = CreateTempoCapableStream(CurrentTrack.Path);
             if (CurrentHandle == 0)
                 return false;
 
@@ -45,50 +64,77 @@ namespace AIDJ.Core.Services
         }
 
         /// <summary>
-        /// Choose the next track based on TrackSelector (harmony, BPM, energy).
+        /// Choose the next track based on TrackSelector (harmony, BPM, energy) and pre-plan the transition
+        /// so we know the exact StartOffsetA before we reach MixOutPoint.
         /// </summary>
         public void SelectNextTrack()
         {
             if (_library.Count == 0 || CurrentTrack == null)
             {
                 NextTrack = null;
+                PlannedTransition = null;
                 return;
             }
 
             _context.TargetEnergy = CurrentTrack.Energy;
             NextTrack = TrackSelector.ChooseNext(_library, CurrentTrack, _context);
+
+            if (NextTrack != null)
+            {
+                var ctx = new TransitionContext
+                {
+                    Current = CurrentTrack,
+                    Next = NextTrack,
+                    CurrentEnergy = CurrentTrack.Energy,
+                    TargetEnergy = NextTrack.Energy,
+                    Intensity = 0.7f,
+                    PreferredDurationSeconds = 8.0
+                };
+                PlannedTransition = _planner.Plan(ctx);
+            }
+            else
+            {
+                PlannedTransition = null;
+            }
         }
 
         /// <summary>
-        /// Forbered transition ved at oprette næste stream og generere en TransitionSpec.
+        /// Forbered transition ved at oprette næste stream (med BassFx Tempo-support) og returnere planen.
         /// </summary>
         public TransitionSpec PrepareTransition()
         {
             if (CurrentTrack == null || NextTrack == null)
                 return null;
 
-            NextHandle = Bass.CreateStream(NextTrack.Path, 0, 0, BassFlags.Default);
+            NextHandle = CreateTempoCapableStream(NextTrack.Path);
             if (NextHandle == 0)
                 return null;
 
-            var ctx = new TransitionContext
+            if (PlannedTransition == null)
             {
-                Current = CurrentTrack,
-                Next = NextTrack,
-                CurrentEnergy = CurrentTrack.Energy,
-                TargetEnergy = NextTrack.Energy,
-                Intensity = 0.7f,
-                PreferredDurationSeconds = 8.0
-            };
+                var ctx = new TransitionContext
+                {
+                    Current = CurrentTrack,
+                    Next = NextTrack,
+                    CurrentEnergy = CurrentTrack.Energy,
+                    TargetEnergy = NextTrack.Energy,
+                    Intensity = 0.7f,
+                    PreferredDurationSeconds = 8.0
+                };
+                PlannedTransition = _planner.Plan(ctx);
+            }
 
-            return _planner.Plan(ctx);
+            return PlannedTransition;
         }
 
         /// <summary>
-        /// After a transition has started and the old song has faded out, move focus to the next track.
+        /// After a transition has finished and the old song has faded out, move focus to the next track.
         /// </summary>
         public void AdvanceAfterTransition()
         {
+            LastOutgoingTrack = CurrentTrack;
+            LastIncomingTrack = NextTrack;
+
             CurrentTrack = NextTrack;
             CurrentHandle = NextHandle;
 
@@ -99,17 +145,19 @@ namespace AIDJ.Core.Services
 
             NextTrack = null;
             NextHandle = 0;
+            PlannedTransition = null;
         }
 
         /// <summary>
-        /// Jump to a position before MixOutPoint on the current track.
+        /// Jump to a position before the planned transition start (StartOffsetA) or MixOutPoint.
         /// </summary>
         public void JumpToPreMixOut(double secondsBefore)
         {
             if (CurrentTrack == null || CurrentHandle == 0)
                 return;
 
-            double target = Math.Max(0, CurrentTrack.MixOutPoint - secondsBefore);
+            double anchor = PlannedTransition?.StartOffsetA ?? CurrentTrack.MixOutPoint;
+            double target = Math.Max(0, anchor - secondsBefore);
             long bytes = Bass.ChannelSeconds2Bytes(CurrentHandle, target);
             Bass.ChannelSetPosition(CurrentHandle, bytes);
         }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -16,25 +16,33 @@ namespace AIDJ
 
         static async Task Main(string[] args)
         {
-            if (!Console.IsOutputRedirected)
+            bool simulate = args != null && args.Any(a => a.Equals("--simulate", StringComparison.OrdinalIgnoreCase));
+            var pathArgs = args?.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToArray() ?? Array.Empty<string>();
+
+            if (!simulate && !Console.IsOutputRedirected)
             {
                 Console.Clear();
             }
-            Console.WriteLine("--- AI DJ CONSOLE (Spectral Sync Mode) ---");
+            Console.WriteLine(simulate
+                ? "--- AI DJ SIMULATION (Dry-Run Transition Audit) ---"
+                : "--- AI DJ CONSOLE (Spectral Sync Mode) ---");
 
             // Cross-platform native BASS / BASS_FX library resolver (Linux, macOS, Windows)
             NativeBassResolver.Register();
 
-            if (!Bass.Init(-1, 44100, DeviceInitFlags.Default))
+            int bassDevice = simulate ? 0 : -1; // 0 = No Sound device for headless simulation
+            if (!Bass.Init(bassDevice, 44100, DeviceInitFlags.Default))
             {
                 Console.WriteLine($"Bass Init Failed: {Bass.LastError}");
                 return;
             }
 
+            NativeBassResolver.LoadOptionalPlugins();
+
             try
             {
                 var analysisService = new TrackAnalysisService();
-                string libraryPath = ResolveLibraryPath(args);
+                string libraryPath = ResolveLibraryPath(pathArgs);
 
                 var libraryService = new MusicLibraryService(analysisService);
 
@@ -44,6 +52,12 @@ namespace AIDJ
                 if (library.Count == 0)
                 {
                     Console.WriteLine("No tracks found.");
+                    return;
+                }
+
+                if (simulate)
+                {
+                    RunSimulation(library);
                     return;
                 }
 
@@ -80,19 +94,20 @@ namespace AIDJ
 
                         if (currentSnapshot != null)
                         {
-                            ConsoleVisualizer.Render(currentTrack, nextTrack, pos, currentSnapshot);
+                            ConsoleVisualizer.Render(currentTrack, nextTrack, pos, currentSnapshot, engine.PlannedTransition);
                         }
 
-                        // Transition logic
-                        if (pos >= currentTrack.MixOutPoint && !transitioned && nextTrack != null)
+                        // Transition logic: start præcis på det planlagte StartOffsetA (før MixOutPoint), ikke først ved MixOutPoint!
+                        double triggerTime = engine.PlannedTransition?.StartOffsetA ?? currentTrack.MixOutPoint;
+                        if (pos >= triggerTime && !transitioned && nextTrack != null)
                         {
                             transitioned = true;
 
-                            // Prepare transition (create stream for the next track and generate a plan)
+                            // Prepare transition (create stream for the next track and execute the plan)
                             var spec = engine.PrepareTransition();
                             if (spec != null)
                             {
-                                _ = transitionService.PlayPlannedTransition(engine.CurrentHandle, engine.NextHandle, spec);
+                                await transitionService.PlayPlannedTransition(engine.CurrentHandle, engine.NextHandle, spec);
                             }
 
                             break;
@@ -113,6 +128,90 @@ namespace AIDJ
             finally
             {
                 Bass.Free();
+            }
+        }
+
+        private static void RunSimulation(List<TrackData> library)
+        {
+            Console.WriteLine($"\n================ LIBRARY ANALYSIS ({library.Count} tracks) ================");
+            foreach (var t in library.OrderBy(x => x.Bpm))
+            {
+                string lyricSrc = t.Lyrics != null && t.Lyrics.Count > 0
+                    ? $"{t.Lyrics.Count} lines ({string.Join(",", t.Lyrics.Select(l => l.Source).Distinct())}, {t.Lyrics.Count(l => l.IsHook)} hooks)"
+                    : "NONE";
+
+                Console.WriteLine($"\n[TRACK] {t.Title} ({Path.GetFileName(t.Path)})");
+                Console.WriteLine($"  BPM: {t.Bpm:F1} | Key: {t.Key ?? "?"} | Energy: {t.Energy:F2} | Dur: {t.Duration.TotalSeconds:F1}s | Lyrics: {lyricSrc}");
+                if (t.Sections != null && t.Sections.Count > 0)
+                {
+                    Console.WriteLine("  Sections: " + string.Join(" | ",
+                        t.Sections.Select(s => $"{s.Label} [{s.Start:F1}-{s.End:F1}s{(s.HasVocals ? ",V" : "")}]")));
+                }
+                if (t.EntryCandidates != null && t.EntryCandidates.Count > 0)
+                {
+                    Console.WriteLine("  Entries:  " + string.Join(" ; ",
+                        t.EntryCandidates.Take(3).Select(c => $"{c.Time:F1}s ({c.Score:F2}: {c.Reason})")));
+                }
+                if (t.ExitCandidates != null && t.ExitCandidates.Count > 0)
+                {
+                    Console.WriteLine("  Exits:    " + string.Join(" ; ",
+                        t.ExitCandidates.Take(3).Select(c => $"{c.Time:F1}s ({c.Score:F2}: {c.Reason})")));
+                }
+            }
+
+            Console.WriteLine("\n================ SIMULATED DJ SET & TRANSITIONS ================");
+            var remaining = new List<TrackData>(library);
+            var current = remaining.OrderBy(t => t.Bpm).First();
+            remaining.Remove(current);
+            var ctx = new DjContext();
+
+            int step = 1;
+            while (remaining.Count > 0)
+            {
+                ctx.TargetEnergy = current.Energy;
+                var next = TrackSelector.ChooseNext(remaining, current, ctx);
+                if (next == null) break;
+
+                var tCtx = new TransitionContext
+                {
+                    Current = current,
+                    Next = next,
+                    CurrentEnergy = current.Energy,
+                    TargetEnergy = next.Energy,
+                    Intensity = 0.7f,
+                    PreferredDurationSeconds = 8.0
+                };
+                var spec = transitionPlanner.Plan(tCtx);
+                var dbg = HeuristicTransitionPlanner.LastDebug;
+
+                float effBpmDiff = TrackAnalysisService.CalculateEffectiveBpmDiff(current.Bpm, next.Bpm);
+                bool harmonic = current.Key != null && next.Key != null &&
+                                TrackAnalysisService.IsHarmonicNeighbor(current.Key, next.Key);
+                float tempoStart = spec.Points.FirstOrDefault()?.TempoPercentB ?? 0f;
+                float tempoEnd = spec.Points.LastOrDefault()?.TempoPercentB ?? 0f;
+
+                var vocalsA = current.Lyrics?
+                    .Where(l => l.End > spec.StartOffsetA && l.Start < spec.ExitAnchorA)
+                    .ToList() ?? new List<LyricLine>();
+                var vocalsB = next.Lyrics?
+                    .Where(l => l.End > spec.StartOffsetB && l.Start < spec.StartOffsetB + spec.DurationSeconds)
+                    .ToList() ?? new List<LyricLine>();
+
+                Console.WriteLine($"\n--- Transition #{step}: {current.Title}  -->  {next.Title} ---");
+                Console.WriteLine($"  BPM: {current.Bpm:F1} -> {next.Bpm:F1} (effDiff={effBpmDiff:F1}, TempoB: {tempoStart:+0.0;-0.0;0.0}% -> {tempoEnd:+0.0;-0.0;0.0}%)");
+                Console.WriteLine($"  Key: {current.Key ?? "?"} -> {next.Key ?? "?"} (HarmonicNeighbor={harmonic}, HarmonicMerge={dbg?.HarmonicMerge}) | Energy: {current.Energy:F2} -> {next.Energy:F2}");
+                Console.WriteLine($"  Duration: {spec.DurationSeconds:F2}s");
+                Console.WriteLine($"  Track A (Out): StartOffsetA={spec.StartOffsetA:F2}s -> ExitAnchorA={spec.ExitAnchorA:F2}s / {current.Duration.TotalSeconds:F1}s ({spec.ExitReasonA})");
+                Console.WriteLine($"  Track B (In):  StartOffsetB={spec.StartOffsetB:F2}s -> DropAnchorB={spec.DropAnchorB:F2}s / {next.Duration.TotalSeconds:F1}s ({spec.EntryReasonB})");
+                Console.WriteLine($"  Vocals during overlap: A={vocalsA.Count} lines, B={vocalsB.Count} lines {(vocalsA.Count > 0 && vocalsB.Count > 0 ? "⚠️ POTENTIAL VOCAL CLASH" : "✅ CLEAN")}");
+                if (vocalsA.Count > 0)
+                    Console.WriteLine($"    A vocals: " + string.Join(" / ", vocalsA.Take(3).Select(l => $"[{l.Start:F1}-{l.End:F1}s] \"{l.Text}\"")));
+                if (vocalsB.Count > 0)
+                    Console.WriteLine($"    B vocals: " + string.Join(" / ", vocalsB.Take(3).Select(l => $"[{l.Start:F1}-{l.End:F1}s] \"{l.Text}\"")));
+
+                remaining.Remove(next);
+                current = next;
+                step++;
             }
         }
 

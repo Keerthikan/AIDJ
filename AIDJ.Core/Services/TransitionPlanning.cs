@@ -8,7 +8,11 @@ namespace AIDJ.Core.Services
     {
         public double DurationSeconds { get; set; }
         public double StartOffsetA { get; set; }
+        public double ExitAnchorA { get; set; }
+        public string ExitReasonA { get; set; }
         public double StartOffsetB { get; set; }
+        public double DropAnchorB { get; set; }
+        public string EntryReasonB { get; set; }
         public List<TransitionPoint> Points { get; set; } = new();
     }
 
@@ -41,10 +45,8 @@ namespace AIDJ.Core.Services
 
     public class HeuristicTransitionPlanner : ITransitionPlanner
     {
-        // Debug/inspektionsfelt: hvor mange beats blev brugt til groove-pattern matching i sidste planlægning
         public static int LastPatternBeats { get; private set; } = 0;
 
-        // Ekstra debug-info om seneste planlagte transition
         public class DebugInfo
         {
             public double BaseFadeSeconds { get; set; }
@@ -52,7 +54,10 @@ namespace AIDJ.Core.Services
             public double FinalDurationSeconds { get; set; }
             public bool HarmonicMerge { get; set; }
             public double StartOffsetA { get; set; }
+            public double ExitAnchorA { get; set; }
+            public string ExitReasonA { get; set; }
             public double StartOffsetB { get; set; }
+            public double DropAnchorB { get; set; }
             public double EntryPosB { get; set; }
             public double WindowSeconds { get; set; }
             public double DesiredEnergyDelta { get; set; }
@@ -65,125 +70,154 @@ namespace AIDJ.Core.Services
             var current = ctx.Current;
             var next = ctx.Next;
 
-            double baseFade = TrackAnalysisService.CalculateIntuitiveFade(current, next) / 1000.0;
-            double desired = ctx.PreferredDurationSeconds > 0
-                ? ctx.PreferredDurationSeconds
-                : baseFade;
-
-            double duration = 0.5 * baseFade + 0.5 * desired;
-
-            // Hvis tracks er harmonisk beslægtede, giver vi plads til et længere overlap ("merge")
+            float effectiveBpmDiff = TrackAnalysisService.CalculateEffectiveBpmDiff(current.Bpm, next.Bpm);
             bool harmonicMerge = current.Key != null && next.Key != null &&
-                                  TrackAnalysisService.IsHarmonicNeighbor(current.Key, next.Key);
-            if (harmonicMerge)
+                                 TrackAnalysisService.IsHarmonicNeighbor(current.Key, next.Key) &&
+                                 effectiveBpmDiff <= 10.0f;
+
+            // 1. Phrase-quantized transition duration (in whole bars of B so B's drop hits cleanly on the 1-beat!)
+            double barLenB = next.Bpm > 30 ? (60.0 / next.Bpm) * 4.0 : 2.0;
+            int mixBars = harmonicMerge ? 8 : 4; // 8 bars (~13-16s) for harmonic blends, 4 bars (~6.5-8.5s) for surgical/rap transitions
+            double duration = Math.Clamp(mixBars * barLenB, 5.0, 16.0);
+
+            // 2. Choose structural Exit Anchor on Track A (e.g. End of Chorus 3 before Outro, NEVER waiting for dead tail!)
+            var chosenExit = ChooseStructuralExit(current);
+            double exitAnchorA = chosenExit.Time;
+            string exitReasonA = chosenExit.Reason;
+
+            // 3. Choose structural Drop Anchor on Track B (e.g. start of Chorus 1 / Drop 1)
+            var dropCandidateB = next.EntryCandidates?.FirstOrDefault() ??
+                                 new MixCandidatePoint { Time = next.MixInPoint, Reason = "MixInPoint", Score = 0.8f };
+            double dropAnchorB = dropCandidateB.Time;
+
+            // Align B's drop with A's structural exit!
+            // If B's intro before drop is shorter than duration, shrink duration to match available intro so we don't start < 0s
+            double startOffsetB;
+            string entryReasonB;
+
+            if (dropAnchorB >= 3.5)
             {
-                duration *= 1.5; // længere overgang når harmonien er god
+                if (duration > dropAnchorB)
+                    duration = Math.Max(3.5, dropAnchorB);
+
+                startOffsetB = Math.Max(0.0, dropAnchorB - duration);
+                entryReasonB = $"Intro lead-in -> {dropCandidateB.Reason} @{dropAnchorB:F1}s";
+                LastPatternBeats = mixBars * 4;
+            }
+            else
+            {
+                // Track B drops immediately at 0s -> find best bar-aligned intro entry via spectral groove match
+                double desiredDelta = ctx.TargetEnergy - ctx.CurrentEnergy;
+                startOffsetB = FindBestSpectralEntry(current, next, exitAnchorA, duration, desiredDelta, out int beatsUsed);
+                dropAnchorB = startOffsetB;
+                entryReasonB = $"Groove-matched entry @{startOffsetB:F1}s";
+                LastPatternBeats = beatsUsed;
             }
 
-            // Start lidt før MixOutPoint på A, så vi har en hale at arbejde med
-            double startOffsetA = current.MixOutPoint - duration * 0.8;
-            if (startOffsetA < 0) startOffsetA = 0;
+            // 4. Compute StartOffsetA so the transition FINISHES right at exitAnchorA (or avoids vocal-on-vocal clash!)
+            double startOffsetA = Math.Max(0.0, exitAnchorA - duration);
 
-            // For B vælger vi et indgangspunkt ved at matche spektret/energi mod halen af A
-            double desiredEnergyDelta = ctx.TargetEnergy - ctx.CurrentEnergy;
-            double windowSeconds = Math.Max(2.0, duration * 0.8);
-            int patternBeatsUsed;
-            double startOffsetB = FindBestEntryOffset(current, next, windowSeconds, desiredEnergyDelta, out patternBeatsUsed);
-            LastPatternBeats = patternBeatsUsed;
+            // Vocal-clash protection: check if B already has vocals during the overlap while A ALSO has dense vocals.
+            // If both tracks sing/rap simultaneously for >2.5s, tighten the vocal handoff!
+            double vocalOverlap = ComputeVocalClashSeconds(current.Lyrics, startOffsetA, exitAnchorA, next.Lyrics, startOffsetB, startOffsetB + duration);
+            bool tightVocalHandoff = vocalOverlap > 2.0 && !harmonicMerge;
 
-            // Justér fade-længde efter hvor vi går ind i næste track
-            double entryPos = 0.0;
-            if (next.Duration.TotalSeconds > 0)
-            {
-                entryPos = startOffsetB / next.Duration.TotalSeconds; // 0 = start, 1 = slut
-
-                if (!harmonicMerge)
-                {
-                    // Tidligt i sangen: længere, roligere fade
-                    if (entryPos < 0.3) duration *= 1.2;
-                    // Sent i sangen: kortere og mere beslutsom fade
-                    else if (entryPos > 0.7) duration *= 0.8;
-                }
-                else
-                {
-                    // Harmonic merge: gå lidt ekstra roligt ind hvis vi er tidligt i B,
-                    // og klip lidt hurtigere hvis vi er sent i B
-                    if (entryPos < 0.3) duration *= 1.1;
-                    else if (entryPos > 0.7) duration *= 0.9;
-                }
-            }
+            double entryPos = next.Duration.TotalSeconds > 0
+                ? startOffsetB / next.Duration.TotalSeconds
+                : 0.0;
 
             var spec = new TransitionSpec
             {
                 DurationSeconds = duration,
                 StartOffsetA = startOffsetA,
-                StartOffsetB = startOffsetB
+                ExitAnchorA = exitAnchorA,
+                ExitReasonA = exitReasonA,
+                StartOffsetB = startOffsetB,
+                DropAnchorB = dropAnchorB,
+                EntryReasonB = entryReasonB
             };
 
-            // Gem debug-info til senere logging/inspektion
             LastDebug = new DebugInfo
             {
-                BaseFadeSeconds = baseFade,
-                PreferredSeconds = desired,
+                BaseFadeSeconds = duration,
+                PreferredSeconds = ctx.PreferredDurationSeconds,
                 FinalDurationSeconds = duration,
                 HarmonicMerge = harmonicMerge,
                 StartOffsetA = startOffsetA,
+                ExitAnchorA = exitAnchorA,
+                ExitReasonA = exitReasonA,
                 StartOffsetB = startOffsetB,
+                DropAnchorB = dropAnchorB,
                 EntryPosB = entryPos,
-                WindowSeconds = windowSeconds,
-                DesiredEnergyDelta = desiredEnergyDelta
+                WindowSeconds = duration,
+                DesiredEnergyDelta = ctx.TargetEnergy - ctx.CurrentEnergy
             };
 
-            int steps = Math.Max(4, (int)(duration * 10));
+            // 5. Build Equal-Power Volume, Filter & Tempo curves
+            // Equal-power (cos/sin) keeps total perceived loudness constant at 100% throughout the transition (never "dips under")!
+            int steps = Math.Max(8, (int)(duration * 15));
             for (int i = 0; i <= steps; i++)
             {
                 double t = i * (duration / steps);
                 double progress = duration > 0 ? t / duration : 0.0; // 0..1
-
-                float energyDelta = ctx.TargetEnergy - ctx.CurrentEnergy;
-                double curvePower = energyDelta >= 0 ? 0.8 : 1.2;
 
                 float volA;
                 float volB;
 
                 if (harmonicMerge)
                 {
-                    // Harmonic merge: længere periode hvor begge tracks er høje
-                    if (progress < 0.3)
+                    // Smooth equal-power harmonic blend
+                    volA = (float)Math.Cos(progress * Math.PI * 0.5);
+                    volB = (float)Math.Sin(progress * Math.PI * 0.5);
+                }
+                else if (tightVocalHandoff)
+                {
+                    // Keep A strong during B's instrumental pickup (0..65%), then crisp DJ slam/swap right before B's vocal/drop hits!
+                    if (progress < 0.65)
                     {
-                        // Fade B ind mens A stadig dominerer
-                        volA = 1.0f;
-                        volB = (float)Math.Pow(progress / 0.3, 0.8);
-                    }
-                    else if (progress < 0.7)
-                    {
-                        // Midter-sektion: begge næsten fuldt oppe
-                        double midPhase = (progress - 0.3) / 0.4; // 0..1
-                        volA = (float)(1.0 - 0.2 * midPhase);      // 1.0 -> 0.8
-                        volB = (float)(0.8 + 0.2 * midPhase);      // 0.8 -> 1.0
+                        double p1 = progress / 0.65;
+                        volA = (float)(1.0 - 0.15 * p1);
+                        volB = (float)(0.55 * p1);
                     }
                     else
                     {
-                        // Sidste del: fade A ud og lad B tage over
-                        double endPhase = (progress - 0.7) / 0.3;    // 0..1
-                        volA = (float)(0.8 * (1.0 - endPhase));     // 0.8 -> 0
-                        volB = 1.0f;
+                        double p2 = (progress - 0.65) / 0.35;
+                        volA = (float)(0.85 * Math.Cos(p2 * Math.PI * 0.5));
+                        volB = (float)(0.55 + 0.45 * Math.Sin(p2 * Math.PI * 0.5));
                     }
                 }
                 else
                 {
-                    // Standard crossfade-kurve
-                    volA = (float)Math.Pow(1 - progress, curvePower);
-                    volB = (float)Math.Pow(progress, curvePower);
+                    // Equal-power DJ crossfade: A holds body while B sneaks in, B reaches 1.0 right at dropAnchorB / exitAnchorA!
+                    volA = (float)Math.Cos(progress * Math.PI * 0.5);
+                    volB = (float)Math.Sin(progress * Math.PI * 0.5);
                 }
 
-                float cutoffA = 200f + (float)(progress * 4000f);
-                float cutoffB = 8000f - (float)(progress * 6000f);
+                // Bass-swap EQ filtering:
+                // A keeps its bass for the first 40% of the mix so energy never drops, then sweeps HighPass up (40 -> 2400 Hz)
+                float hpProgress = progress < 0.35 ? 0f : (float)((progress - 0.35) / 0.65);
+                float cutoffA = 35f + hpProgress * 2400f;
 
-                float bpmRatio = current.Bpm > 0 && next.Bpm > 0
-                    ? current.Bpm / next.Bpm
-                    : 1f;
-                float tempoB = 100f + (float)(progress * (bpmRatio * 100f - 100f));
+                // B starts warm/clear (2200 Hz, NOT muffled 600 Hz!) and opens completely to 18 kHz right before the drop!
+                float cutoffB = 2200f + (float)(Math.Min(1.0, progress * 1.2) * 15800f);
+
+                // Gentle, bounded tempo glide (±8% max)
+                float bpmRatio = 1f;
+                if (current.Bpm > 0 && next.Bpm > 0)
+                {
+                    float r1 = current.Bpm / next.Bpm;
+                    float rHalf = (current.Bpm * 2f) / next.Bpm;
+                    float rDouble = (current.Bpm * 0.5f) / next.Bpm;
+
+                    bpmRatio = r1;
+                    if (Math.Abs(rHalf - 1f) < Math.Abs(bpmRatio - 1f)) bpmRatio = rHalf;
+                    if (Math.Abs(rDouble - 1f) < Math.Abs(bpmRatio - 1f)) bpmRatio = rDouble;
+
+                    bpmRatio = Math.Clamp(bpmRatio, 0.92f, 1.08f);
+                }
+
+                float startTempoB = bpmRatio * 100f;
+                float tempoB = startTempoB + (float)(progress * (100f - startTempoB));
 
                 spec.Points.Add(new TransitionPoint
                 {
@@ -199,212 +233,90 @@ namespace AIDJ.Core.Services
             return spec;
         }
 
-        // --- Evidence-based helpers til at vælge entry offset i næste track ---
-        private static double FrameEnergy(float[] frame)
+        private static MixCandidatePoint ChooseStructuralExit(TrackData current)
         {
-            if (frame == null || frame.Length < 3) return 0;
-            return frame[0] + frame[1] + frame[2];
-        }
-
-        private static double WindowAverageEnergy(List<float[]> map, double tStart, double tEnd)
-        {
-            var frames = map.Where(f => f[3] >= tStart && f[3] <= tEnd).ToList();
-            if (frames.Count == 0) return 0;
-            return frames.Average(FrameEnergy);
-        }
-
-        private static float[] WindowAverageSpectrum(List<float[]> map, double tStart, double tEnd)
-        {
-            var frames = map.Where(f => f[3] >= tStart && f[3] <= tEnd).ToList();
-            if (frames.Count == 0) return new float[3];
-
-            float bass = frames.Average(f => f[0]);
-            float mids = frames.Average(f => f[1]);
-            float highs = frames.Average(f => f[2]);
-            return new[] { bass, mids, highs };
-        }
-
-        private static double SpectrumDistance(float[] a, float[] b)
-        {
-            double db0 = a[0] - b[0];
-            double db1 = a[1] - b[1];
-            double db2 = a[2] - b[2];
-            return Math.Sqrt(db0 * db0 + db1 * db1 + db2 * db2);
-        }
-
-        // Byg en sekvens af beat-"fingeraftryk" (bass/mid/high) over et antal beats
-        private static List<float[]> BuildBeatSequence(List<float[]> map, double bpm, double startTime, int beats)
-        {
-            var seq = new List<float[]>();
-            if (map == null || map.Count == 0 || bpm <= 0 || beats <= 0)
-                return seq;
-
-            double beatLen = 60.0 / bpm;
-
-            for (int b = 0; b < beats; b++)
+            if (current.ExitCandidates != null && current.ExitCandidates.Count > 0)
             {
-                double tStart = startTime + b * beatLen;
-                double tEnd = tStart + beatLen;
-
-                var frames = map.Where(f => f[3] >= tStart && f[3] <= tEnd).ToList();
-                if (frames.Count == 0)
-                    break;
-
-                float bass = frames.Average(f => f[0]);
-                float mids = frames.Average(f => f[1]);
-                float highs = frames.Average(f => f[2]);
-                seq.Add(new[] { bass, mids, highs });
+                return current.ExitCandidates
+                    .OrderByDescending(c => c.Score)
+                    .First();
             }
 
-            return seq;
-        }
-
-        private static double SequenceDistance(List<float[]> seqA, List<float[]> seqB)
-        {
-            if (seqA == null || seqB == null || seqA.Count == 0 || seqB.Count == 0)
-                return double.PositiveInfinity;
-
-            int n = Math.Min(seqA.Count, seqB.Count);
-            if (n == 0) return double.PositiveInfinity;
-
-            double sum = 0.0;
-            for (int i = 0; i < n; i++)
+            return new MixCandidatePoint
             {
-                var a = seqA[i];
-                var b = seqB[i];
-                double db0 = a[0] - b[0];
-                double db1 = a[1] - b[1];
-                double db2 = a[2] - b[2];
-                sum += db0 * db0 + db1 * db1 + db2 * db2;
-            }
-
-            return Math.Sqrt(sum / n);
+                Time = current.MixOutPoint,
+                Reason = "Beat-aware MixOut",
+                Score = 0.5f
+            };
         }
 
-        private static double FindBestEntryOffset(TrackData current, TrackData next,
-                                                 double windowSeconds,
-                                                 double desiredEnergyDelta,
-                                                 out int beatsUsed)
+        private static double ComputeVocalClashSeconds(
+            List<LyricLine> lyricsA, double a0, double a1,
+            List<LyricLine> lyricsB, double b0, double b1)
         {
+            if (lyricsA == null || lyricsB == null || lyricsA.Count == 0 || lyricsB.Count == 0)
+                return 0.0;
+
+            double duration = Math.Min(a1 - a0, b1 - b0);
+            if (duration <= 0) return 0.0;
+
+            double clash = 0.0;
+            double step = 0.2;
+            for (double dt = 0; dt < duration; dt += step)
+            {
+                double ta = a0 + dt;
+                double tb = b0 + dt;
+                bool vocA = lyricsA.Any(l => ta >= l.Start && ta <= l.End);
+                bool vocB = lyricsB.Any(l => tb >= l.Start && tb <= l.End);
+                if (vocA && vocB)
+                    clash += step;
+            }
+            return clash;
+        }
+
+        private static double FindBestSpectralEntry(
+            TrackData current, TrackData next, double aEnd, double windowSeconds, double desiredEnergyDelta, out int beatsUsed)
+        {
+            beatsUsed = 0;
             var mapA = current.SpectralMap;
             var mapB = next.SpectralMap;
-            beatsUsed = 0;
             if (mapA == null || mapB == null || mapA.Count == 0 || mapB.Count == 0)
-            {
-                return next.MixInPoint; // fallback til din eksisterende logik
-            }
-
-            // 1. Halen af A
-            double aEnd = current.MixOutPoint;
-            double aStart = Math.Max(0, aEnd - windowSeconds);
-            var aAvgSpec = WindowAverageSpectrum(mapA, aStart, aEnd);
-            double aEnergy = WindowAverageEnergy(mapA, aStart, aEnd);
-
-            // Byg en adaptiv groove-sekvens i A: forsøg 16 beats, fald tilbage til 8 eller 4 hvis nødvendigt
-            int beatsForPattern = 16;
-            double beatLenA = current.Bpm > 0 ? 60.0 / current.Bpm : windowSeconds / beatsForPattern;
-            double seqLenA = beatLenA * beatsForPattern;
-            double seqStartA = Math.Max(0, aEnd - seqLenA);
-            var seqA = BuildBeatSequence(mapA, current.Bpm, seqStartA, beatsForPattern);
-
-            if (seqA.Count < 8)
-            {
-                beatsForPattern = 8;
-                beatLenA = current.Bpm > 0 ? 60.0 / current.Bpm : windowSeconds / beatsForPattern;
-                seqLenA = beatLenA * beatsForPattern;
-                seqStartA = Math.Max(0, aEnd - seqLenA);
-                seqA = BuildBeatSequence(mapA, current.Bpm, seqStartA, beatsForPattern);
-            }
-
-            if (seqA.Count < 4)
-            {
-                beatsForPattern = 4;
-                beatLenA = current.Bpm > 0 ? 60.0 / current.Bpm : windowSeconds / beatsForPattern;
-                seqLenA = beatLenA * beatsForPattern;
-                seqStartA = Math.Max(0, aEnd - seqLenA);
-                seqA = BuildBeatSequence(mapA, current.Bpm, seqStartA, beatsForPattern);
-            }
-
-            // 2. Kandidat-interval i B
-            // Start et stykke inde i nummeret i stedet for helt ved MixInPoint,
-            // så vi oftere rammer sektioner midt i tracket.
-            double minStart = next.MixInPoint + 5.0; // 5 sekunder efter første "groove"
-            double maxStart = next.Duration.TotalSeconds - windowSeconds - 2.0; // buffer til slutningen
-
-            // Hvis tracket er for kort, falder vi tilbage til MixInPoint
-            if (maxStart <= minStart)
                 return next.MixInPoint;
 
-            double bestOffset = minStart;
+            double aStart = Math.Max(0, aEnd - windowSeconds);
+            var aFrames = mapA.Where(f => f[3] >= aStart && f[3] <= aEnd).ToList();
+            if (aFrames.Count == 0) return next.MixInPoint;
+
+            float[] aSpec = { aFrames.Average(f => f[0]), aFrames.Average(f => f[1]), aFrames.Average(f => f[2]) };
+            double beatLenB = next.Bpm > 0 ? 60.0 / next.Bpm : 0.5;
+            double step = beatLenB * 4.0;
+            double maxStart = Math.Min(next.Duration.TotalSeconds * 0.20, next.Duration.TotalSeconds - windowSeconds - 5.0);
+            if (maxStart <= 0) return 0.0;
+
+            double bestT = 0.0;
             double bestScore = double.NegativeInfinity;
-            beatsUsed = (seqA != null && seqA.Count >= 2) ? beatsForPattern : 0;
+            beatsUsed = 16;
 
-            // 3. Scan kandidater i B på beat-grid, hvis muligt
-            double beatLen = next.Bpm > 0 ? 60.0 / next.Bpm : 0.0;
-            double step = beatLen > 0 ? beatLen : 0.25; // fallback til 0.25s hvis BPM ikke giver mening
-
-            // Start på nærmeste beat efter minStart
-            double t0 = minStart;
-            if (beatLen > 0)
+            for (double t = 0; t <= maxStart; t += step)
             {
-                double beatsFromZero = Math.Ceiling(minStart / beatLen);
-                t0 = beatsFromZero * beatLen;
-                if (t0 < minStart) t0 += beatLen;
-            }
+                var bFrames = mapB.Where(f => f[3] >= t && f[3] <= t + windowSeconds).ToList();
+                if (bFrames.Count == 0) continue;
 
-            for (double t = t0; t <= maxStart; t += step)
-            {
-                double bStart = t;
-                double bEnd = t + windowSeconds;
+                float b0 = bFrames.Average(f => f[0]);
+                float b1 = bFrames.Average(f => f[1]);
+                float b2 = bFrames.Average(f => f[2]);
+                if (b0 + b1 + b2 < 0.005f) continue;
 
-                var bAvgSpec = WindowAverageSpectrum(mapB, bStart, bEnd);
-                double bEnergy = WindowAverageEnergy(mapB, bStart, bEnd);
-
-                // Sekvens-baseret groove-match over flere beats i B
-                double patternScore = 0.0;
-                if (seqA != null && seqA.Count >= 2 && next.Bpm > 0)
-                {
-                    var seqB = BuildBeatSequence(mapB, next.Bpm, bStart, beatsForPattern);
-                    if (seqB.Count >= 2)
-                    {
-                        double seqDist = SequenceDistance(seqA, seqB);
-                        patternScore = -seqDist; // mindre afstand = bedre match
-                    }
-                }
-
-                // Spektral kontinuitet (gennemsnitligt vindue)
-                double specDist = SpectrumDistance(aAvgSpec, bAvgSpec);
-                double continuityScore = -specDist; // mindre distance = bedre
-
-                // Energi-match mod ønsket ændring
-                double energyDelta = bEnergy - aEnergy;
-                double energyScore = -Math.Abs(energyDelta - desiredEnergyDelta);
-
-                // Straf for at starte for tæt på slutningen af sangen
-                double tailPenalty = 0.0;
-                double totalLen = next.Duration.TotalSeconds;
-                if (totalLen > 0)
-                {
-                    double center = totalLen * 0.6; // vi vil typisk ligge før ~60% inde
-                    if (t > center)
-                    {
-                        double tailFrac = (t - center) / (totalLen - center);
-                        tailFrac = Math.Clamp(tailFrac, 0.0, 1.0);
-                        tailPenalty = -tailFrac; // -1 når vi er helt til sidst
-                    }
-                }
-
-                // Kombiner score: groove-pattern + spektral kontinuitet + energi + blød straf for at ligge tæt på slutningen
-                double score = 0.5 * patternScore + 0.3 * continuityScore + 0.15 * energyScore + 0.05 * tailPenalty;
-
+                double dist = Math.Sqrt(Math.Pow(aSpec[0] - b0, 2) + Math.Pow(aSpec[1] - b1, 2) + Math.Pow(aSpec[2] - b2, 2));
+                double score = -dist;
                 if (score > bestScore)
                 {
                     bestScore = score;
-                    bestOffset = t;
+                    bestT = t;
                 }
             }
 
-            return bestOffset;
+            return bestT;
         }
     }
 }
