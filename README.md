@@ -2,10 +2,10 @@
 
 AIDJ is an experimental AI-powered DJ engine that:
 
-- **Preprocesses audio tracks** offline into spectral maps, BPM, key, energy, and mix points.
+- **Preprocesses audio tracks** offline into spectral maps, BPM, Camelot key, energy, timestamped lyrics (LRCLIB + Whisper.net sync calibration), and musical structure (`Intro`, `Verse`, `Chorus`, `Drop`, `Breakdown`, `Bridge`, `Outro`).
 - **Chooses the next track** based on harmony, BPM, and energy.
-- **Plans and plays transitions** between two tracks using a heuristic, spectral, beat-aware engine.
-- **Logs “weird” mixes** so you can later inspect *why* a transition felt wrong.
+- **Plans and plays transitions** between two tracks using a heuristic, structure- and beat-aware engine with `BassFx` tempo matching.
+- **Simulates & logs mixes** (`--simulate` dry-run audit + live `L` logging) so you can inspect *why* a transition felt right or wrong.
 
 The goal is to move from “hard-coded crossfades” to an engine that has enough musical context to make transitions that *feel* intuitive, and to be **explainable** when they don’t.
 
@@ -14,13 +14,17 @@ The goal is to move from “hard-coded crossfades” to an engine that has enoug
 ## 1. Repository structure
 
 ```text
-AIDJ.sln
-AIDJ.Core/          # Analysis, models, heuristics (pure library)
+AIDJ.sln                  # .NET 10 solution
+AIDJ.Core/                # Analysis, models, heuristics (pure library)
   Models/
     TrackData.cs
     AnalysisContainer.cs
+    TrackStructureModels.cs
   Services/
     TrackAnalysisService.cs
+    TrackStructureAnalyzer.cs
+    LyricsService.cs      # LRCLIB lookup + Whisper.net offset sync & fallback
+    NativeBassResolver.cs # Cross-platform BASS / BASS_FX / AAC loader
     TrackSelection.cs
     TransitionPlanning.cs
     TransitionService.cs
@@ -28,12 +32,12 @@ AIDJ.Core/          # Analysis, models, heuristics (pure library)
     MusicLibraryService.cs
     ITrackAnalysisService.cs
 
-AIDJ/               # Console app + debug visualizer
-  Program.cs
+AIDJ/                     # Console app + flicker-free ANSI visualizer & simulator
+  Program.cs              # Live playback + --simulate dry-run mode
   ConsoleVisualizer.cs
   TransitionLogger.cs
-
-MusicLibrary/       # Local audio files (*.mp3) and their JSON analyses (*.mp3.json)
+  runtimes/               # Native BASS libraries (linux-x64, linux-arm64, osx, win-x64)
+  MusicLibrary/           # Local audio files (*.mp3, gitignored) + JSON analyses (*.mp3.json)
 ```
 
 ---
@@ -462,25 +466,30 @@ Current limitations:
 
 Planned / possible extensions:
 
-- Proper beat-grid and downbeat detection to align StartB more precisely with musical “1”s.
-- Stem separation (e.g. vocal vs music) to:
-  - avoid mixing out in the middle of a sentence,
-  - deliberately extend vocal phrases between tracks.
-- A small GUI or notebook-based inspector to:
-  - browse `transition_log.txt`,
-  - open and visualize the two spectral JSONs for each logged case.
+- **Vocal-clash avoidance & adaptive transition styles:** automatically switch to short Echo-Out / Filter-Drop cuts when BPM gaps are large or both tracks have active vocals in the overlap window.
+- **Offline transition WAV renderer + AI Audio Critic:** render each planned transition to a short 15–20s audio clip offline so a multimodal audio AI can listen, score, and suggest adjustments automatically.
+- **Proper beat-grid and downbeat detection** to align `StartOffsetB` precisely with musical “1”s.
+- **Bridge-track / crate suggestions** to fill BPM/genre gaps in a library.
 
 ---
 
 ## 9. Running the project
 
-1. Put your `.mp3` files in `AIDJ/MusicLibrary/` (these should be `.gitignore`’d; only JSONs and code live in Git).
-2. Build and run the `AIDJ` console project (e.g. from Rider or `dotnet run`).
-3. Watch the console visualizer:
-   - See NOW/NEXT, BPM, keys, mix in/out, and spectral bars.
-   - Press `J` to jump near mix-out.
-   - Press `L` when something sounds off to log the context.
-4. Inspect `transition_log.txt` and the `.json` analyses to evolve the heuristics.
+Requires **.NET 10 SDK**. Native BASS / BASS_FX / AAC libraries are bundled under `AIDJ/runtimes/` for Linux (`x64`, `arm64`), macOS, and Windows.
+
+1. Put your `.mp3` files in `AIDJ/MusicLibrary/` (`.mp3` files are `.gitignore`’d; only `.mp3.json` analyses and code live in Git).
+2. **Live playback mode:**
+   ```bash
+   dotnet run --project AIDJ
+   ```
+   - Watch the live ANSI structure & lyric monitor (NOW/NEXT, active section, live & upcoming lyrics, 3-band spectral bars, and mix plan).
+   - Press `J` to jump 10 seconds before the planned mix start.
+   - Press `L` to log the current or just-finished transition to `transition_log.txt`.
+3. **Headless simulation / audit mode (`--simulate`):**
+   ```bash
+   dotnet run --project AIDJ -- --simulate
+   ```
+   - Analyzes any new tracks (including LRCLIB + Whisper.net offset calibration) and prints the full simulated DJ set order, detected sections, entry/exit candidates, BPM/key compatibility, and vocal-clash checks for every transition — without needing an audio output device.
 
 ---
 
