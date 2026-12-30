@@ -12,7 +12,10 @@
 *.env
 *.mp3
 *.wav
+*.onnx
+.venv/
 RenderedTransitions/
+Stems/
 .DS_Store
 .idea/
 

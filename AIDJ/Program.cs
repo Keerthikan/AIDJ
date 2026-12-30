@@ -219,7 +219,7 @@ namespace AIDJ
                 Console.WriteLine($"\n--- Transition #{step}: {current.Title}  -->  {next.Title} ---");
                 Console.WriteLine($"  BPM: {current.Bpm:F1} -> {next.Bpm:F1} (effDiff={effBpmDiff:F1}, TempoB: {tempoStart:+0.0;-0.0;0.0}% -> {tempoEnd:+0.0;-0.0;0.0}%)");
                 Console.WriteLine($"  Key: {current.Key ?? "?"} -> {next.Key ?? "?"} (HarmonicNeighbor={harmonic}, HarmonicMerge={dbg?.HarmonicMerge}) | Energy: {current.Energy:F2} -> {next.Energy:F2}");
-                Console.WriteLine($"  Style: {spec.Style} | Duration: {spec.DurationSeconds:F2}s | EchoOutA: {spec.UseEchoOutA}");
+                Console.WriteLine($"  Style: {spec.Style} | Duration: {spec.DurationSeconds:F2}s | VocalStemMuteA: {(spec.UseVocalStemMuteA ? $"@{spec.VocalMuteOffsetSeconds:F2}s" : "Off")}");
                 Console.WriteLine($"  Track A (Out): StartOffsetA={spec.StartOffsetA:F2}s -> ExitAnchorA={spec.ExitAnchorA:F2}s / {current.Duration.TotalSeconds:F1}s ({spec.ExitReasonA})");
                 Console.WriteLine($"  Track B (In):  StartOffsetB={spec.StartOffsetB:F2}s -> DropAnchorB={spec.DropAnchorB:F2}s / {next.Duration.TotalSeconds:F1}s ({spec.EntryReasonB})");
                 Console.WriteLine($"  BeatGrid:      A(beat1={current.FirstBeatSeconds:F3}s, bar1={current.FirstDownbeatSeconds:F3}s) | B(beat1={next.FirstBeatSeconds:F3}s, bar1={next.FirstDownbeatSeconds:F3}s)");

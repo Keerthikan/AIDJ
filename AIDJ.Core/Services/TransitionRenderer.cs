@@ -30,11 +30,27 @@ namespace AIDJ.Core.Services
 
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputWavPath)) ?? ".");
 
-            int srcA = Bass.CreateStream(trackA.Path, 0, 0, BassFlags.Decode | BassFlags.Float);
+            double startA = Math.Max(0.0, spec.StartOffsetA - leadInSec);
+            double actualLeadIn = spec.StartOffsetA - startA;
+            double transDur = Math.Max(0.5, spec.DurationSeconds);
+            double totalDur = actualLeadIn + transDur + leadOutSec;
+
+            // Optional ONNX 2-stem separation on Track A's transition window (enables clean vocal mute while drums/synths continue!)
+            StemService.StemPair stemsA = spec.UseVocalStemMuteA
+                ? StemService.GetOrCreateWindowStems(trackA.Path, startA, actualLeadIn + transDur + 0.25)
+                : default;
+
+            int srcA = stemsA.IsAvailable
+                ? Bass.CreateStream(stemsA.InstrumentalWavPath, 0, 0, BassFlags.Decode | BassFlags.Float)
+                : Bass.CreateStream(trackA.Path, 0, 0, BassFlags.Decode | BassFlags.Float);
+            int srcAVoc = stemsA.IsAvailable
+                ? Bass.CreateStream(stemsA.VocalsWavPath, 0, 0, BassFlags.Decode | BassFlags.Float)
+                : 0;
             int srcBDecode = Bass.CreateStream(trackB.Path, 0, 0, BassFlags.Decode | BassFlags.Float);
             if (srcA == 0 || srcBDecode == 0)
             {
                 if (srcA != 0) Bass.StreamFree(srcA);
+                if (srcAVoc != 0) Bass.StreamFree(srcAVoc);
                 if (srcBDecode != 0) Bass.StreamFree(srcBDecode);
                 return false;
             }
@@ -48,12 +64,10 @@ namespace AIDJ.Core.Services
 
             try
             {
-                double startA = Math.Max(0.0, spec.StartOffsetA - leadInSec);
-                double actualLeadIn = spec.StartOffsetA - startA;
-                double transDur = Math.Max(0.5, spec.DurationSeconds);
-                double totalDur = actualLeadIn + transDur + leadOutSec;
-
-                Bass.ChannelSetPosition(srcA, Bass.ChannelSeconds2Bytes(srcA, startA));
+                if (!stemsA.IsAvailable)
+                {
+                    Bass.ChannelSetPosition(srcA, Bass.ChannelSeconds2Bytes(srcA, startA));
+                }
                 if (spec.StartOffsetB > 0)
                 {
                     Bass.ChannelSetPosition(srcB, Bass.ChannelSeconds2Bytes(srcB, spec.StartOffsetB));
@@ -66,6 +80,8 @@ namespace AIDJ.Core.Services
                 bool transitionEnded = false;
 
                 Bass.ChannelGetInfo(srcA, out var infoA);
+                ChannelInfo infoAVoc = default;
+                if (srcAVoc != 0) Bass.ChannelGetInfo(srcAVoc, out infoAVoc);
                 Bass.ChannelGetInfo(srcB, out var infoB);
 
                 int chunkFrames = (int)(SampleRate * ChunkSeconds);
@@ -83,6 +99,7 @@ namespace AIDJ.Core.Services
                     bool inLeadOut = t >= actualLeadIn + transDur;
 
                     float volA = 1.0f;
+                    float vocalVolA = 1.0f;
                     float volB = 0.0f;
 
                     if (inTransition)
@@ -118,6 +135,7 @@ namespace AIDJ.Core.Services
 
                         Bass.ChannelSetAttribute(srcB, ChannelAttribute.Tempo, pt.TempoPercentB - 100f);
                         volA = pt.VolumeA;
+                        vocalVolA = pt.VocalVolA;
                         volB = pt.VolumeB;
                     }
                     else if (inLeadOut)
@@ -130,11 +148,15 @@ namespace AIDJ.Core.Services
                             Bass.ChannelSetAttribute(srcB, ChannelAttribute.Tempo, 0f);
                         }
                         volA = 0.0f;
+                        vocalVolA = 0.0f;
                         volB = 1.0f;
                     }
 
                     float[] bufA = (inLeadIn || inTransition)
                         ? ReadResampledStereoChunk(srcA, infoA, chunkFrames)
+                        : null;
+                    float[] bufAVoc = (srcAVoc != 0 && (inLeadIn || inTransition))
+                        ? ReadResampledStereoChunk(srcAVoc, infoAVoc, chunkFrames)
                         : null;
                     float[] bufB = (inTransition || inLeadOut)
                         ? ReadResampledStereoChunk(srcB, infoB, chunkFrames)
@@ -143,9 +165,10 @@ namespace AIDJ.Core.Services
                     for (int i = 0; i < chunkSamples; i++)
                     {
                         float sampleA = (bufA != null && i < bufA.Length) ? bufA[i] : 0f;
+                        float sampleAVoc = (bufAVoc != null && i < bufAVoc.Length) ? bufAVoc[i] : 0f;
                         float sampleB = (bufB != null && i < bufB.Length) ? bufB[i] : 0f;
 
-                        float s = (sampleA * volA) + (sampleB * volB);
+                        float s = (sampleA * volA) + (sampleAVoc * volA * vocalVolA) + (sampleB * volB);
 
                         // Soft clip / clamp to [-1, 1]
                         s = Math.Clamp(s, -1f, 1f);
@@ -161,6 +184,7 @@ namespace AIDJ.Core.Services
             finally
             {
                 Bass.StreamFree(srcA);
+                if (srcAVoc != 0) Bass.StreamFree(srcAVoc);
                 Bass.StreamFree(srcB);
             }
         }
@@ -190,6 +214,7 @@ namespace AIDJ.Core.Services
                         MidGainDbA = p0.MidGainDbA + (p1.MidGainDbA - p0.MidGainDbA) * f,
                         LowGainDbB = p0.LowGainDbB + (p1.LowGainDbB - p0.LowGainDbB) * f,
                         MidGainDbB = p0.MidGainDbB + (p1.MidGainDbB - p0.MidGainDbB) * f,
+                        VocalVolA = p0.VocalVolA + (p1.VocalVolA - p0.VocalVolA) * f,
                         TempoPercentB = p0.TempoPercentB + (p1.TempoPercentB - p0.TempoPercentB) * f
                     };
                 }

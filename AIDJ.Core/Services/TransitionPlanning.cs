@@ -15,6 +15,8 @@ namespace AIDJ.Core.Services
         public string EntryReasonB { get; set; }
         public string Style { get; set; } = "Blend";
         public bool UseEchoOutA { get; set; }
+        public bool UseVocalStemMuteA { get; set; }
+        public double VocalMuteOffsetSeconds { get; set; }
         public List<TransitionPoint> Points { get; set; } = new();
     }
 
@@ -29,6 +31,7 @@ namespace AIDJ.Core.Services
         public float MidGainDbA { get; set; }
         public float LowGainDbB { get; set; }
         public float MidGainDbB { get; set; }
+        public float VocalVolA { get; set; } = 1.0f;
         public float TempoPercentB { get; set; }
     }
 
@@ -198,9 +201,13 @@ namespace AIDJ.Core.Services
                 exitAnchorA = startOffsetA + duration;
             }
 
-            // Check remaining vocal clash in the actual overlap window
+            // Check remaining vocal clash & compute phrase-safe Vocal Stem Mute point on Track A
             double vocalOverlap = ComputeVocalClashSeconds(current.Lyrics, startOffsetA, startOffsetA + duration, next.Lyrics, startOffsetB, startOffsetB + duration);
             bool tightVocalHandoff = vocalOverlap > 1.5 && style != "VocalImmediateCut";
+
+            double aVocalSecs = ComputeActiveVocalSeconds(current.Lyrics, startOffsetA, startOffsetA + duration);
+            bool useVocalStemMuteA = style != "VocalImmediateCut" && aVocalSecs > 0.5;
+            double vocalMuteAtT = ComputeVocalMuteOffset(current.Lyrics, startOffsetA, next.Lyrics, startOffsetB, duration);
 
             // Compute tempo match ratio (keep B phase-locked to A during the blend when within ±12%!)
             float lockedTempoB = 100f;
@@ -236,7 +243,9 @@ namespace AIDJ.Core.Services
                 DropAnchorB = dropAnchorB,
                 EntryReasonB = entryReasonB,
                 Style = style,
-                UseEchoOutA = useEchoOutA
+                UseEchoOutA = useEchoOutA,
+                UseVocalStemMuteA = useVocalStemMuteA,
+                VocalMuteOffsetSeconds = vocalMuteAtT
             };
 
             LastDebug = new DebugInfo
@@ -347,6 +356,17 @@ namespace AIDJ.Core.Services
                     }
                 }
 
+                // Smooth phrase-safe Vocal Stem mute curve on Track A (0.45s fade right after last clean vocal line!)
+                float vocalVolA = 1.0f;
+                if (useVocalStemMuteA)
+                {
+                    const double muteFade = 0.45;
+                    if (t >= vocalMuteAtT + muteFade)
+                        vocalVolA = 0.0f;
+                    else if (t > vocalMuteAtT)
+                        vocalVolA = (float)Math.Cos(((t - vocalMuteAtT) / muteFade) * Math.PI * 0.5);
+                }
+
                 spec.Points.Add(new TransitionPoint
                 {
                     TimeSeconds = t,
@@ -358,11 +378,56 @@ namespace AIDJ.Core.Services
                     MidGainDbA = midA,
                     LowGainDbB = lowB,
                     MidGainDbB = midB,
+                    VocalVolA = vocalVolA,
                     TempoPercentB = tempoB
                 });
             }
 
             return spec;
+        }
+
+        /// <summary>
+        /// Finds the cleanest phrase boundary inside [0..duration] to mute Track A's vocal stem so
+        /// Track A finishes its lyric line cleanly BEFORE Track B's vocals enter (or before the 65% mark),
+        /// letting Track A's instrumental beat continue cleanly through the 3-band EQ bass-swap!
+        /// </summary>
+        private static double ComputeVocalMuteOffset(
+            List<LyricLine> lyricsA, double startOffsetA,
+            List<LyricLine> lyricsB, double startOffsetB,
+            double duration)
+        {
+            if (lyricsA == null || lyricsA.Count == 0 || duration <= 0)
+                return duration * 0.5;
+
+            // Latest moment Track A's vocals should be muted: either 0.25s before Track B's first vocal in the overlap,
+            // or at 65% of the transition (whichever comes first).
+            double deadlineT = duration * 0.65;
+            if (lyricsB != null && lyricsB.Count > 0)
+            {
+                var firstB = lyricsB
+                    .Where(l => l.End > startOffsetB && l.Start < startOffsetB + duration)
+                    .OrderBy(l => l.Start)
+                    .FirstOrDefault();
+                if (firstB != null)
+                {
+                    double relB = Math.Max(0.0, firstB.Start - startOffsetB);
+                    deadlineT = Math.Min(deadlineT, Math.Max(0.0, relB - 0.25));
+                }
+            }
+
+            // Prefer muting right after the last Track A lyric line that finishes before deadlineT
+            var finishingLine = lyricsA
+                .Where(l => l.End >= startOffsetA + 0.2 && l.End <= startOffsetA + deadlineT + 0.35)
+                .OrderByDescending(l => l.End)
+                .FirstOrDefault();
+
+            if (finishingLine != null)
+            {
+                return Math.Clamp((finishingLine.End - startOffsetA) + 0.08, 0.0, Math.Max(0.0, duration - 0.5));
+            }
+
+            // Otherwise, if Track B sings right away or Track A is mid-line, mute early so A runs purely instrumental
+            return Math.Clamp(deadlineT * 0.5, 0.0, Math.Max(0.0, duration - 0.5));
         }
 
         private static double SnapToBeatGrid(double rawTime, double firstBeat, double firstDownbeat, float bpm, bool preferDownbeat)
