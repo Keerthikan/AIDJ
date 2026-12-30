@@ -462,14 +462,14 @@ namespace AIDJ.Core.Services
         }
 
         /// <summary>
-        /// Scans ALL structural sections & downbeats across 0%..72% of Track B (not just 0:00/Intro!)
-        /// to find the exact musical cue point whose bass density and total energy match Track A's outgoing section.
-        /// Eliminates dead-air intros, video skits, and abrupt energy cliffs!
+        /// Scans structural sections & downbeats across the iconic early part of Track B (0%..42%, max 75s)
+        /// so we never jump awkwardly into a late bridge/breakdown @2:30 (like One Kiss @151s!),
+        /// while still freely skipping dead-air intros/skits to cue straight onto Drop 1, Chorus 1, or Verse 1.
         /// </summary>
         private static MixCandidatePoint FindBestFullTrackEntryB(TrackData current, TrackData next, double exitAnchorA, double windowSec)
         {
             double durB = next.Duration.TotalSeconds;
-            double maxEntryB = Math.Max(10.0, durB * 0.72);
+            double maxEntryB = Math.Min(Math.Max(15.0, durB * 0.42), 75.0);
             double barLenB = next.Bpm > 30 ? (60.0 / next.Bpm) * 4.0 : 2.0;
 
             // Measure Track A's outgoing bass & total energy over the 8s leading into exitAnchorA
@@ -692,6 +692,143 @@ namespace AIDJ.Core.Services
                     MidGainDbB = midB,
                     VocalVolA = vocalVolA,
                     VocalVolB = vocalVolB,
+                    TempoPercentB = lockedTempoB
+                });
+            }
+
+            return spec;
+        }
+
+        /// <summary>
+        /// Builds a club "Fake-Drop / Drop-Swap" transition (inspired by "It's That Time x Memories"):
+        /// Rides Track A's 4-bar vocal/energy build-up with a rising low-end tension sweep,
+        /// then cuts Track A cleanly RIGHT ON BEAT 1 and slams straight into Track B's iconic Drop 1 / Chorus 1!
+        /// </summary>
+        public static TransitionSpec PlanDropSwap(TrackData current, TrackData next)
+        {
+            double beatLenA = current.Bpm > 30 ? 60.0 / current.Bpm : 0.5;
+            double barLenA = beatLenA * 4.0;
+
+            // Tempo-lock Track B to Track A if within ±12%
+            float bpmRatio = 1.0f;
+            bool beatmatched = false;
+            if (current.Bpm > 30 && next.Bpm > 30)
+            {
+                float r1 = current.Bpm / next.Bpm;
+                float rHalf = (current.Bpm * 2f) / next.Bpm;
+                float rDouble = (current.Bpm * 0.5f) / next.Bpm;
+                bpmRatio = r1;
+                if (Math.Abs(rHalf - 1f) < Math.Abs(bpmRatio - 1f)) bpmRatio = rHalf;
+                if (Math.Abs(rDouble - 1f) < Math.Abs(bpmRatio - 1f)) bpmRatio = rDouble;
+                if (bpmRatio >= 0.88f && bpmRatio <= 1.12f)
+                {
+                    bpmRatio = Math.Clamp(bpmRatio, 0.90f, 1.10f);
+                    beatmatched = true;
+                }
+            }
+            float lockedTempoB = beatmatched ? bpmRatio * 100f : 100f;
+
+            // Track B: land straight on the ACTUAL high-bass Drop 1 (first 45% of Track B)
+            // Find the exact first high-bass frame inside the strongest Drop so we never land 2 bars early on a pre-drop fill!
+            double maxDropB = Math.Min(Math.Max(20.0, next.Duration.TotalSeconds * 0.45), 95.0);
+            var dropSecB = next.Sections?
+                .Where(s => s.Start <= maxDropB && (s.Type == TrackSectionType.Drop || s.Type == TrackSectionType.Chorus))
+                .OrderByDescending(s => s.AvgBass + s.AvgEnergy)
+                .FirstOrDefault();
+            double rawDropB = dropSecB != null ? dropSecB.Start : next.MixInPoint;
+            if (next.SpectralMap != null && dropSecB != null)
+            {
+                // Refine rawDropB to the exact moment bass actually kicks in (>= 75% of section max bass)
+                var secFrames = next.SpectralMap.Where(f => f[3] >= dropSecB.Start && f[3] <= dropSecB.End).ToList();
+                if (secFrames.Count > 5)
+                {
+                    float peakBass = secFrames.Max(f => f[0]);
+                    var bassHit = secFrames.FirstOrDefault(f => f[0] >= peakBass * 0.70f);
+                    if (bassHit != null) rawDropB = bassHit[3];
+                }
+            }
+            double dropDownbeatB = SnapToBeatGrid(rawDropB, next.FirstBeatSeconds, next.FirstDownbeatSeconds, next.Bpm, preferDownbeat: true);
+
+            // Start Track B 2 bars BEFORE dropDownbeatB so any pre-drop hype vocal/riser (e.g. "Move that body... HEY!")
+            // layers cleanly over Track A's rising HPF tension sweep, and BOTH slam right onto Beat 1 of the Drop!
+            double barLenB = next.Bpm > 30 ? (60.0 / next.Bpm) * 4.0 : 2.0;
+            double preDropBarsB = Math.Min(barLenB * 2.0, dropDownbeatB);
+            double startOffsetB = SnapToBeatGrid(Math.Max(0.0, dropDownbeatB - preDropBarsB), next.FirstBeatSeconds, next.FirstDownbeatSeconds, next.Bpm, preferDownbeat: true);
+            double preDropDurA = (dropDownbeatB - startOffsetB) / Math.Max(0.5, bpmRatio);
+
+            // Track A: finish at the end of a rising Chorus/Breakdown/Bridge, extending by preDropDurA so the HPF sweep + B pre-drop land on Beat 1!
+            var exitCand = ChooseStructuralExit(current);
+            double exitA = RefineExitAnchorA(exitCand.Time, current.Lyrics);
+            double totalDur = Math.Clamp(Math.Max(barLenA * 4.0, preDropDurA + barLenA * 2.0), 6.0, 11.0);
+            double startOffsetA = SnapToBeatGrid(Math.Max(0.0, exitA - (totalDur - preDropDurA)), current.FirstBeatSeconds, current.FirstDownbeatSeconds, current.Bpm, preferDownbeat: true);
+            double duration = totalDur;
+            double preDropStartRelT = Math.Max(0.0, duration - preDropDurA);
+
+            var spec = new TransitionSpec
+            {
+                DurationSeconds = duration,
+                StartOffsetA = startOffsetA,
+                ExitAnchorA = startOffsetA + duration,
+                ExitReasonA = $"DropSwap HPF Build-Up ({exitCand.Reason})",
+                StartOffsetB = startOffsetB,
+                DropAnchorB = dropDownbeatB,
+                EntryReasonB = $"DropSwap pre-drop @{startOffsetB:F1}s -> SLAM [{dropSecB?.Label ?? "Drop"}] @{dropDownbeatB:F1}s",
+                Style = "DropSwap",
+                UseEchoOutA = false,
+                UseVocalStemMuteA = false
+            };
+
+            // 0 .. preDropStartRelT: Track A plays full energy.
+            // preDropStartRelT .. 97%: Track A sweeps HighPass (35 -> 1600 Hz) building club tension while Track B's 2-bar pre-drop
+            //   vocal/riser (with bass killed -24 dB) layers on top!
+            // 97% .. 100% (EXACT BEAT 1 OF DROP!): Track A slams to 0, Track B's bass opens to 0 dB & volume hits 100%!
+            int steps = Math.Max(24, (int)(duration * 25));
+            for (int i = 0; i <= steps; i++)
+            {
+                double t = i * (duration / steps);
+                double p = duration > 0 ? t / duration : 1.0;
+
+                float volA, volB, lowA, lowB, cutoffA;
+                if (t < preDropStartRelT)
+                {
+                    volA = 1.0f;
+                    volB = 0.0f;
+                    lowA = 0f;
+                    lowB = -24f;
+                    cutoffA = 35f;
+                }
+                else if (p < 0.96)
+                {
+                    double bp = (t - preDropStartRelT) / Math.Max(0.2, duration * 0.96 - preDropStartRelT);
+                    volA = (float)(1.0 - 0.25 * bp);
+                    volB = (float)(0.70 + 0.30 * bp);
+                    lowA = (float)(-18.0 * bp);
+                    lowB = -24f; // keep B's sub killed until exact Beat 1 drop!
+                    cutoffA = 35f + (float)(bp * bp * 1550f); // Pioneer DJM exponential HPF tension sweep!
+                }
+                else
+                {
+                    double sp = (p - 0.96) / 0.04;
+                    volA = (float)(0.75 * Math.Cos(sp * Math.PI * 0.5));
+                    volB = 1.0f;
+                    lowA = -24f;
+                    lowB = (float)(-24.0 * (1.0 - sp)); // SLAM Track B's bass in right on Beat 1!
+                    cutoffA = 1600f + (float)(sp * 1400f);
+                }
+
+                spec.Points.Add(new TransitionPoint
+                {
+                    TimeSeconds = t,
+                    VolumeA = volA,
+                    VolumeB = volB,
+                    FilterCutoffA = cutoffA,
+                    FilterCutoffB = 18000f,
+                    LowGainDbA = lowA,
+                    MidGainDbA = 0f,
+                    LowGainDbB = lowB,
+                    MidGainDbB = 0f,
+                    VocalVolA = 1.0f,
+                    VocalVolB = 1.0f,
                     TempoPercentB = lockedTempoB
                 });
             }

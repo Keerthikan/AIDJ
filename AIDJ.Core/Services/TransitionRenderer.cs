@@ -127,9 +127,9 @@ namespace AIDJ.Core.Services
                     Bass.ChannelSetPosition(srcB, Bass.ChannelSeconds2Bytes(srcB, spec.StartOffsetB));
                 }
 
-                // Set up 3-band DJ EQ filters (LowShelf bass-swap @180Hz + PeakingEQ mid carve @1000Hz)
-                int fxLowA = 0, fxMidA = 0, fxLowB = 0, fxMidB = 0;
-                BQFParameters lowA = null, midA = null, lowB = null, midB = null;
+                // Set up 3-band DJ EQ filters (LowShelf bass-swap @180Hz + PeakingEQ mid carve @1000Hz + optional HPF sweep for DropSwap)
+                int fxLowA = 0, fxMidA = 0, fxHpA = 0, fxLowB = 0, fxMidB = 0;
+                BQFParameters lowA = null, midA = null, hpA = null, lowB = null, midB = null;
                 bool transitionStarted = false;
                 bool transitionEnded = false;
 
@@ -186,6 +186,13 @@ namespace AIDJ.Core.Services
                             if (fxLowB != 0) Bass.FXSetParameters(fxLowB, lowB);
                             if (fxMidB != 0) Bass.FXSetParameters(fxMidB, midB);
 
+                            if (spec.Style == "DropSwap")
+                            {
+                                fxHpA = Bass.ChannelSetFX(srcA, EffectType.BQF, 3);
+                                hpA = new BQFParameters { lFilter = BQFType.HighPass, fCenter = Math.Max(30f, pt.FilterCutoffA), fGain = 0f, fBandwidth = 1f };
+                                if (fxHpA != 0) Bass.FXSetParameters(fxHpA, hpA);
+                            }
+
                             // Gentle HighShelf de-harshing (-3.0 dB @ 4800 Hz) on isolated ONNX vocal stem
                             // so separated vocals sound warm and glued instead of thin/metallic!
                             if (srcAVoc != 0)
@@ -207,6 +214,7 @@ namespace AIDJ.Core.Services
                         {
                             if (fxLowA != 0 && lowA != null) { lowA.fGain = pt.LowGainDbA; Bass.FXSetParameters(fxLowA, lowA); }
                             if (fxMidA != 0 && midA != null) { midA.fGain = pt.MidGainDbA; Bass.FXSetParameters(fxMidA, midA); }
+                            if (fxHpA != 0 && hpA != null) { hpA.fCenter = Math.Max(30f, pt.FilterCutoffA); Bass.FXSetParameters(fxHpA, hpA); }
                             if (fxLowB != 0 && lowB != null) { lowB.fGain = pt.LowGainDbB; Bass.FXSetParameters(fxLowB, lowB); }
                             if (fxMidB != 0 && midB != null) { midB.fGain = pt.MidGainDbB; Bass.FXSetParameters(fxMidB, midB); }
                         }
@@ -254,6 +262,7 @@ namespace AIDJ.Core.Services
                     }
 
                     bool inLoopPhaseB = inTransition && loopInstBufB != null && (t - actualLeadIn) < loopTotalDurationSec;
+                    bool holdBForDropSwap = spec.Style == "DropSwap" && inTransition && volB <= 0.001f;
 
                     float[] bufA = (inLeadIn || inTransition)
                         ? ReadResampledStereoChunk(srcA, infoA, chunkFrames)
@@ -261,12 +270,12 @@ namespace AIDJ.Core.Services
                     float[] bufAVoc = (srcAVoc != 0 && (inLeadIn || inTransition))
                         ? ReadResampledStereoChunk(srcAVoc, infoAVoc, chunkFrames)
                         : null;
-                    // While Track B is looping its instrumental runway, DO NOT advance srcB / srcBVoc!
-                    // The moment the loop releases, srcB + srcBVoc start playing from exact StartOffsetB on the 1-beat!
-                    float[] bufB = (!inLoopPhaseB && (inTransition || inLeadOut))
+                    // While Track B is looping its instrumental runway (or parked waiting for a DropSwap on Beat 1),
+                    // DO NOT advance srcB / srcBVoc so it launches on the EXACT millisecond of Beat 1!
+                    float[] bufB = (!inLoopPhaseB && !holdBForDropSwap && (inTransition || inLeadOut))
                         ? ReadResampledStereoChunk(srcB, infoB, chunkFrames)
                         : null;
-                    float[] bufBVoc = (!inLoopPhaseB && srcBVoc != 0 && (inTransition || inLeadOut))
+                    float[] bufBVoc = (!inLoopPhaseB && !holdBForDropSwap && srcBVoc != 0 && (inTransition || inLeadOut))
                         ? ReadResampledStereoChunk(srcBVoc, infoBVoc, chunkFrames)
                         : null;
 

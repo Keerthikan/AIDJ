@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 
 namespace AIDJ.Core.Services
 {
@@ -21,7 +22,10 @@ namespace AIDJ.Core.Services
             if (!Directory.Exists(libraryPath))
                 throw new DirectoryNotFoundException($"Library path not found: {libraryPath}");
 
-            var files = Directory.GetFiles(libraryPath, "*.mp3");
+            var files = Directory.GetFiles(libraryPath)
+                .Where(f => f.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase) ||
+                            f.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase))
+                .ToArray();
             var library = new List<TrackData>();
 
             foreach (var file in files)

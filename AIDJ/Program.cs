@@ -21,8 +21,9 @@ namespace AIDJ
             bool syncLyrics = args != null && args.Any(a => a.Equals("--sync-lyrics", StringComparison.OrdinalIgnoreCase));
             bool wordplayDemo = args != null && args.Any(a => a.Equals("--wordplay-demo", StringComparison.OrdinalIgnoreCase));
             bool mashupDemo = args != null && args.Any(a => a.Equals("--mashup-demo", StringComparison.OrdinalIgnoreCase));
+            bool dropSwapDemo = args != null && args.Any(a => a.Equals("--dropswap-demo", StringComparison.OrdinalIgnoreCase));
             bool useAiPlanner = args != null && args.Any(a => a.Equals("--ai-planner", StringComparison.OrdinalIgnoreCase));
-            bool headless = simulate || renderTransitions || syncLyrics || wordplayDemo || mashupDemo;
+            bool headless = simulate || renderTransitions || syncLyrics || wordplayDemo || mashupDemo || dropSwapDemo;
             var pathArgs = args?.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToArray() ?? Array.Empty<string>();
 
             if (!headless && !Console.IsOutputRedirected)
@@ -74,6 +75,12 @@ namespace AIDJ
 
                 if (headless)
                 {
+                    if (dropSwapDemo)
+                    {
+                        string dDir = Path.Combine(Path.GetDirectoryName(libraryPath) ?? Directory.GetCurrentDirectory(), "RenderedTransitions");
+                        RunDropSwapDemo(library, dDir);
+                        return;
+                    }
                     if (mashupDemo)
                     {
                         string mDir = Path.Combine(Path.GetDirectoryName(libraryPath) ?? Directory.GetCurrentDirectory(), "RenderedTransitions");
@@ -162,6 +169,29 @@ namespace AIDJ
             {
                 Bass.Free();
             }
+        }
+
+        private static void RunDropSwapDemo(List<TrackData> library, string renderOutputDir)
+        {
+            Console.WriteLine("\n================ DROP-SWAP DEMO (Build-Up A -> Drop B) ================");
+            var memories = library.FirstOrDefault(t => t.Title.Contains("Memor", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(t.Path).Contains("Memor", StringComparison.OrdinalIgnoreCase));
+            var itsThatTime = library.FirstOrDefault(t => t.Title.Contains("That Time", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(t.Path).Contains("That_Time", StringComparison.OrdinalIgnoreCase));
+
+            if (memories == null || itsThatTime == null)
+            {
+                Console.WriteLine("Could not find 'Memories' and 'It's That Time' in MusicLibrary.");
+                return;
+            }
+
+            Directory.CreateDirectory(renderOutputDir);
+            var spec = HeuristicTransitionPlanner.PlanDropSwap(memories, itsThatTime);
+            Console.WriteLine($"  Track A (Build-Up): {memories.Title} (BPM={memories.Bpm:F1}) @ StartA={spec.StartOffsetA:F2}s -> ExitA={spec.ExitAnchorA:F2}s");
+            Console.WriteLine($"  Track B (Drop 1):   {itsThatTime.Title} (BPM={itsThatTime.Bpm:F1}) @ StartB={spec.StartOffsetB:F2}s ({spec.EntryReasonB})");
+            Console.WriteLine($"  Duration: {spec.DurationSeconds:F2}s");
+
+            string wavPath = Path.Combine(renderOutputDir, "dropswap_01_Memories_to_Its_That_Time.wav");
+            bool ok = TransitionRenderer.RenderToWav(memories, itsThatTime, spec, wavPath, leadInSec: 4.0, leadOutSec: 8.0);
+            Console.WriteLine(ok ? $"  🎵 Rendered WAV: {wavPath}" : $"  ❌ Failed: {wavPath}");
         }
 
         private static void RunMashupDemo(List<TrackData> library, string renderOutputDir)
