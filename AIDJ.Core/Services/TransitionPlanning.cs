@@ -998,9 +998,9 @@ namespace AIDJ.Core.Services
             if (startOffsetA + duration > current.Duration.TotalSeconds - 2.0)
                 duration = Math.Max(10.0, current.Duration.TotalSeconds - startOffsetA - 2.0);
 
-            // End Track A's vocal cleanly right at the end of the final bar (no early mid-bar chop!)
+            // End Track A's vocal cleanly before the final beat so it clears 100% before Track B's vocal enters
             double vocalMuteA = hasBreakdownPayoff
-                ? Math.Max(duration * 0.85, duration - 0.55)
+                ? Math.Max(duration * 0.85, duration - 0.85)
                 : duration - Math.Clamp(barLenA * 1.0, 1.5, 2.5);
             if (!hasBreakdownPayoff)
             {
@@ -1012,8 +1012,8 @@ namespace AIDJ.Core.Services
                     vocalMuteA = Math.Clamp((lastLineA.End - startOffsetA) + 0.08, duration * 0.65, duration - 0.8);
             }
 
-            // Keep Track B's own vocal muted across the entire mashup until Track A's 8-bar phrase finishes cleanly!
-            double vocalUnmuteB = Math.Min(duration - 0.15, vocalMuteA + 0.25);
+            // Keep Track B's own vocal muted across the entire mashup until Track A's vocal has 100% cleared (zero overlap!)
+            double vocalUnmuteB = Math.Min(duration - 0.20, vocalMuteA + 0.35);
 
             var spec = new TransitionSpec
             {
@@ -1052,29 +1052,28 @@ namespace AIDJ.Core.Services
                 float lowA = t < swapDur ? (float)(-24.0 * (t / swapDur)) : -24f;
                 float lowB = t < swapDur * 0.5 ? (float)(-18.0 * (1.0 - t / (swapDur * 0.5))) : 0f;
 
-                // Track A's vocal stem envelope: sits warmly at 0.90, ducks cleanly during the 4-bar breakdown tension,
-                // and opens cleanly right on Drop Beat 1 (with 80ms micro-ramp so Beat-1 transients like "IT'S" hit at 100%!).
-                float vocalVolA = 0.90f;
+                // Track A's vocal stem envelope: sits glued inside the mix at 0.76 (-1.5 dB vs 0.90) so it never sounds pasted-on
+                float vocalVolA = 0.76f;
                 if (duckStartRel >= 0 && duckEndRel > duckStartRel)
                 {
                     double duckIn = Math.Max(0.0, duckStartRel - 0.25);
                     double duckOut = Math.Max(duckIn + 0.5, duckEndRel - 0.08);
                     const double duckFade = 0.25;
                     if (t >= duckIn && t < duckIn + duckFade)
-                        vocalVolA = 0.90f * (float)Math.Cos(((t - duckIn) / duckFade) * Math.PI * 0.5);
+                        vocalVolA = 0.76f * (float)Math.Cos(((t - duckIn) / duckFade) * Math.PI * 0.5);
                     else if (t >= duckIn + duckFade && t < duckOut)
                         vocalVolA = 0.0f;
                     else if (t >= duckOut && t < duckOut + 0.08)
-                        vocalVolA = 0.90f * (float)Math.Sin(((t - duckOut) / 0.08) * Math.PI * 0.5);
+                        vocalVolA = 0.76f * (float)Math.Sin(((t - duckOut) / 0.08) * Math.PI * 0.5);
                 }
 
-                const double fadeA = 0.40;
+                const double fadeA = 0.30;
                 if (t >= vocalMuteA + fadeA) vocalVolA = 0.0f;
                 else if (t > vocalMuteA) vocalVolA *= (float)Math.Cos(((t - vocalMuteA) / fadeA) * Math.PI * 0.5);
 
-                // Track B's vocal stays 100% silent while Track A's vocal owns the mashup, then swells in cleanly after A finishes
+                // Track B's vocal stays 100% silent while Track A's vocal owns the mashup, then swells in cleanly after A clears
                 float vocalVolB = 0.0f;
-                const double fadeB = 0.45;
+                const double fadeB = 0.25;
                 if (t >= vocalUnmuteB + fadeB) vocalVolB = 1.0f;
                 else if (t > vocalUnmuteB) vocalVolB = (float)Math.Sin(((t - vocalUnmuteB) / fadeB) * Math.PI * 0.5);
 
