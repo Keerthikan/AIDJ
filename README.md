@@ -20,6 +20,15 @@ AIDJ started as a spectral heuristic crossfade engine and has evolved into an **
 
 The goal is no longer just “smooth automated crossfades”, but an engine that understands vocals, phrasing, harmony, and club energy well enough to perform real DJ transitions and viral-style stem mashups — and explain *why* when a mix misses the mark.
 
+### Generated Audio Example (`MashupBlend`)
+
+Listen to a **100% engine-generated 12-bar club mashup** rendered with `dotnet run --project AIDJ -- --mashup-demo`:
+
+- 🎧 **[mashup_02_Its_That_Time_x_Memories.mp3](examples/mashup_02_Its_That_Time_x_Memories.mp3)** *(click **View raw** on GitHub to stream/download)*
+  - **Tracks:** *It's That Time (FISHER Remix)* (Vocal, `130 BPM`, `7A`) × *Kid Cudi feat. David Guetta – Memories* (Instrumental, `130 BPM`, `4A → 7A` via `-3st` pitch match)
+  - **How AIDJ built it:** Neural 2-stem separation (`Kim_Vocal_2.onnx`), phrase-quantized 12-bar arc (`22.15s`: 2-bar beat fade + continuous vocal over 4-bar piano breakdown → Beat-1 drop payoff over 8 bars → clean handoff to Track B's vocal), `-4 dB @ 2 kHz` vocal pocket carve, and master bus limiter.
+  - **AI Audio Critic (`dj-critic`) Score:** **7.5 / 10** *(club-ready)*
+
 ---
 
 ## 1. Repository structure

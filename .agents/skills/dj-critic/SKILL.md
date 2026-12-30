@@ -43,8 +43,9 @@ For each transition, evaluate:
 1. **Overall Score (1–10)** — Be **ruthlessly strict** (calibrated directly to the user's real ears — NEVER inflate scores!):
    - **Human Ground-Truth Calibration Anchors:**
      - Tonally clean, harmonically matched blend that cues into an awkward/late section of Track B (`Mwaki -> One Kiss @151s`) = **`6.0 / 10`** (NOT 7+).
+     - Harmonically key-matched club stem mashup with clean breakdown/drop structure (`Its That Time x Memories` `-3st` inst), but too long (~57s) and slightly off-phrase/mid-bar chop at edges = **`5.5 / 10`** (good foundation, needs bar/phrase tightening).
      - Beatmatched blend with noticeable energy mismatch during fade (`Move -> One Kiss`) = **`4.5–5.0 / 10`** (NOT 7–8!).
-     - Raw/dry ONNX acapella pasted abruptly onto another track with an energy/tonal cliff (`mashup_01`) = **`3.0 / 10`** (NOT 6.5!).
+     - Out-of-key (`4A` vs `8B` unshifted) or wrong-section ONNX acapella mashup with mid-sentence vocal chop (`mashup_01` *God's Plan × Love Me*) = **`2.0–3.0 / 10`** (NEVER 6.0 — wrong key or wrong musical section is an immediate fail!).
      - Off-by-bars cue or broken wordplay (`Vossi Bop -> In Da Club`) = **`1.5–2.5 / 10`**.
    - **Scale:**
      - `8.5–10`: Indistinguishable from a real pro DJ set — seamless energy, zero stem/bleed artifacts, natural phrasing, genuine musical magic.

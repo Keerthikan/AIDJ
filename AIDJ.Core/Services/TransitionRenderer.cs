@@ -200,7 +200,13 @@ namespace AIDJ.Core.Services
                             lowA = new BQFParameters { lFilter = BQFType.LowShelf, fCenter = 180f, fGain = pt.LowGainDbA, fBandwidth = 1f, fS = 0.8f };
                             midA = new BQFParameters { lFilter = BQFType.PeakingEQ, fCenter = 1000f, fGain = pt.MidGainDbA, fBandwidth = 1.5f };
                             lowB = new BQFParameters { lFilter = BQFType.LowShelf, fCenter = 180f, fGain = pt.LowGainDbB, fBandwidth = 1f, fS = 0.8f };
-                            midB = new BQFParameters { lFilter = BQFType.PeakingEQ, fCenter = 1000f, fGain = pt.MidGainDbB, fBandwidth = 1.5f };
+                            midB = new BQFParameters
+                            {
+                                lFilter = BQFType.PeakingEQ,
+                                fCenter = spec.Style == "MashupBlend" ? 2000f : 1000f,
+                                fGain = pt.MidGainDbB,
+                                fBandwidth = spec.Style == "MashupBlend" ? 1.8f : 1.5f
+                            };
 
                             if (fxLowA != 0) Bass.FXSetParameters(fxLowA, lowA);
                             if (fxMidA != 0) Bass.FXSetParameters(fxMidA, midA);
@@ -242,14 +248,21 @@ namespace AIDJ.Core.Services
                         volA = pt.VolumeA;
                         if (stemsA.IsAvailable && spec.UseVocalStemMuteA)
                         {
-                            // Respect pt.VocalVolA (including MashupBlend breakdown ducking), AND snap final vocal exit
-                            // to an audio-verified quiet vocal pause so we never chop a lyric line mid-sentence!
-                            vocalVolA = spec.Style == "MashupBlend" ? pt.VocalVolA : 1.0f;
-                            const double muteFade = 0.45;
-                            if (relT >= audioSnappedMuteRelT + muteFade)
-                                vocalVolA = 0.0f;
-                            else if (relT > audioSnappedMuteRelT)
-                                vocalVolA *= (float)Math.Cos(((relT - audioSnappedMuteRelT) / muteFade) * Math.PI * 0.5);
+                            if (spec.Style == "MashupBlend" && spec.DropAnchorB > spec.StartOffsetB + 1.0)
+                            {
+                                // Phrase-quantized Breakdown->Drop Mashup: trust exact 4-/8-bar phrase envelope in pt.VocalVolA!
+                                vocalVolA = pt.VocalVolA;
+                            }
+                            else
+                            {
+                                // Respect pt.VocalVolA AND snap final vocal exit to an audio-verified quiet vocal pause
+                                vocalVolA = spec.Style == "MashupBlend" ? pt.VocalVolA : 1.0f;
+                                const double muteFade = 0.45;
+                                if (relT >= audioSnappedMuteRelT + muteFade)
+                                    vocalVolA = 0.0f;
+                                else if (relT > audioSnappedMuteRelT)
+                                    vocalVolA *= (float)Math.Cos(((relT - audioSnappedMuteRelT) / muteFade) * Math.PI * 0.5);
+                            }
                         }
                         else
                         {

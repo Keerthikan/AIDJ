@@ -207,7 +207,7 @@ namespace AIDJ
                 Console.WriteLine($"  Track A (Vocal):        {trackA.Title} (BPM={trackA.Bpm:F1}, Key={trackA.Key}) @ StartA={spec.StartOffsetA:F2}s | PitchA={spec.VocalPitchShiftSemitonesA:+0;-0;0}st");
                 Console.WriteLine($"  Track B (Instrumental): {trackB.Title} (BPM={trackB.Bpm:F1}, Key={trackB.Key}) @ StartB={spec.StartOffsetB:F2}s | PitchB={spec.PitchShiftSemitonesB:+0;-0;0}st");
                 Console.WriteLine($"  Plan: Dur={spec.DurationSeconds:F2}s | {spec.EntryReasonB}");
-                if (spec.VocalDuckStartSeconds > 0)
+                if (spec.VocalDuckStartSeconds >= 0 && spec.VocalDuckEndSeconds > spec.VocalDuckStartSeconds)
                     Console.WriteLine($"  Breakdown Duck: Vocal A pulls out [{spec.VocalDuckStartSeconds:F1}s..{spec.VocalDuckEndSeconds:F1}s] -> returns on Drop!");
 
                 string wavPath = Path.Combine(renderOutputDir, fileName);

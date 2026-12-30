@@ -908,20 +908,26 @@ namespace AIDJ.Core.Services
             float vocalPitchShiftA = 0f;
             float pitchShiftB = Math.Abs(rawKeyShiftAtoB) <= 3 ? -rawKeyShiftAtoB : 0f;
 
-            // Choose Track B's instrumental pocket:
-            // Prefer the first groove section with solid bass (e.g. Verse 1 @ 1.9s in Memories, or Verse 1 @ 71.5s in Love Me)
+            // Resolve true Beat-1 downbeat phase from each track's sharpest bass Drop/Breakdown onset
+            // (prevents Beat-2 / Beat-3 phase-comb ambiguity in BeatGridAnalyzer from shifting tracks by 1-2 beats!)
+            double trueDownbeatA = ResolveTrueBarDownbeat(current);
+            double trueDownbeatB = ResolveTrueBarDownbeat(next);
+
+            // Choose Track B's instrumental pocket & detect Breakdown -> Drop payoff arc
+            double beatLenB = next.Bpm > 30 ? 60.0 / next.Bpm : 0.5;
+            double barLenB = beatLenB * 4.0;
+
             var grooveSecB = next.Sections?
                 .FirstOrDefault(s => s.AvgBass >= 0.015f && s.End - s.Start >= 10.0);
             double rawStartB = grooveSecB != null ? grooveSecB.Start : 0.0;
-            double startOffsetB = SnapToBeatGrid(rawStartB, next.FirstBeatSeconds, next.FirstDownbeatSeconds, next.Bpm, preferDownbeat: true);
+            double startOffsetB = SnapToStrictBar(rawStartB, trueDownbeatB, next.Bpm, barsPerPhrase: 1);
 
             // Detect if Track B has a Breakdown/Bridge -> Drop/Chorus payoff arc within 60s of startOffsetB
-            // (e.g., Memories: Verse 1 [1.9-15s] -> Chorus 1 [15-29.5s] -> Bridge 1 [29.5-44.3s] -> Drop 1 [44.3-66.5s]!)
             var breakdownB = next.Sections?
                 .FirstOrDefault(s =>
                     (s.Type == TrackSectionType.Breakdown || s.Type == TrackSectionType.Bridge) &&
-                    s.Start >= startOffsetB + barLenA * 6.0 &&
-                    s.Start <= startOffsetB + 40.0 &&
+                    s.Start >= startOffsetB + barLenB * 4.0 &&
+                    s.Start <= startOffsetB + 45.0 &&
                     (s.End - s.Start) >= 6.0);
 
             var dropAfterBreakdownB = breakdownB != null
@@ -933,63 +939,81 @@ namespace AIDJ.Core.Services
 
             bool hasBreakdownPayoff = breakdownB != null && dropAfterBreakdownB != null;
 
-            // Choose Track A's iconic vocal window:
-            // 1. Thematic lyric match (e.g., "love me") or strong hook when Track A has rich lyrics
-            // 2. For club/dance tracks with sparse lyrics (e.g. FISHER Remix), start at Breakdown 1 / vocal build-up
-            string titleKeyB = (next.Title ?? "").ToLowerInvariant().Replace("_", " ").Replace("-", " ");
-            var themeLineA = current.Lyrics?
-                .Where(l => l.Start >= 25.0 && l.Start <= current.Duration.TotalSeconds - barLenA * 6.0)
-                .FirstOrDefault(l =>
-                    (!string.IsNullOrWhiteSpace(titleKeyB) && titleKeyB.Contains("love me") && l.Text.Contains("love me", StringComparison.OrdinalIgnoreCase)) ||
-                    (current.Lyrics.Count >= 15 && l.IsHook));
-
-            double rawStartA;
-            if (themeLineA != null)
-            {
-                rawStartA = Math.Max(4.0, themeLineA.Start - 0.15);
-            }
-            else
-            {
-                // Club/dance track fallback: start at Breakdown 1 (where dance vocals usually enter cleanly) or first vocal Chorus
-                var vocalBuildA = current.Sections?
-                    .FirstOrDefault(s => s.Type == TrackSectionType.Breakdown && s.Start >= 15.0 && (s.End - s.Start) >= 12.0)
-                    ?? current.Sections?.FirstOrDefault(s => s.HasVocals && s.Start >= 15.0);
-                rawStartA = vocalBuildA != null ? vocalBuildA.Start : Math.Max(4.0, current.Duration.TotalSeconds * 0.25);
-            }
-
-            double startOffsetA = SnapToBeatGrid(rawStartA, current.FirstBeatSeconds, current.FirstDownbeatSeconds, current.Bpm, preferDownbeat: true);
-
-            // Duration: if Track B has a Breakdown -> Drop arc, span the full arc (Groove + Breakdown + 8 bars of Peak Drop);
-            // otherwise use a clean 8-bar acapella-over-beat runway.
             double duration;
             double duckStartRel = -1.0;
             double duckEndRel = -1.0;
+            double startOffsetA;
+            double dropDownbeatB = startOffsetB;
+
             if (hasBreakdownPayoff)
             {
-                duckStartRel = (breakdownB.Start - startOffsetB) / Math.Max(0.5, bpmRatio);
-                duckEndRel = (dropAfterBreakdownB.Start - startOffsetB) / Math.Max(0.5, bpmRatio);
-                duration = Math.Clamp(duckEndRel + barLenA * 8.0, 28.0, 62.0);
+                // Quantize Drop Beat 1 strictly to Track B's TRUE Beat-1 downbeat (e.g. 44.35s in Memories)
+                dropDownbeatB = SnapToStrictBar(dropAfterBreakdownB.Start, trueDownbeatB, next.Bpm, barsPerPhrase: 4);
+
+                // Crisp 12-bar continuous-vocal club DJ arc (~22s at 130 BPM):
+                // Track A's beat glides smoothly into Track B's 4-bar breakdown while Track A's vocal KEEPS SINGING
+                // continuously over Track B's piano/chords -> Track B's peak Drop explodes right on Beat 1 (Bar 5)
+                // -> Track A's vocal finishes its 8-bar drop phrase cleanly into Track B!
+                int preBreakdownBars = 0;
+                int breakdownBars = 4;
+                int dropPayoffBars = 8;
+
+                int barsBeforeDrop = preBreakdownBars + breakdownBars;
+                startOffsetB = Math.Max(0.0, dropDownbeatB - barsBeforeDrop * barLenB);
+                // Keep vocal CONTINUOUS through the 4-bar breakdown (no awkward stop-and-restart!)
+                duckStartRel = -1.0;
+                duckEndRel = -1.0;
+                duration = ((barsBeforeDrop + dropPayoffBars) * barLenB) / Math.Max(0.5, bpmRatio);
+
+                // Align Track A's peak vocal hook / Chorus 1 directly onto Beat 1 of Track B's Drop (duckEndRel)!
+                var peakChorusA = current.Sections?
+                    .FirstOrDefault(s => (s.Type == TrackSectionType.Chorus || s.HasVocals) && s.Start >= barsBeforeDrop * barLenA + 4.0);
+                double rawHookA = peakChorusA != null
+                    ? peakChorusA.Start
+                    : (current.Lyrics?.FirstOrDefault(l => l.IsHook && l.Start >= barsBeforeDrop * barLenA + 4.0)?.Start
+                       ?? Math.Max(barsBeforeDrop * barLenA + 4.0, current.Duration.TotalSeconds * 0.30));
+
+                // Snap Track A's peak vocal entry strictly to a TRUE 4-bar Beat-1 phrase downbeat, then back-calculate StartOffsetA
+                double hookDownbeatA = SnapToStrictBar(rawHookA, trueDownbeatA, current.Bpm, barsPerPhrase: 4);
+                startOffsetA = Math.Max(0.0, hookDownbeatA - barsBeforeDrop * barLenA);
             }
             else
             {
+                // Standard 8-bar Acapella-over-Beat Mashup
+                string titleKeyB = (next.Title ?? "").ToLowerInvariant().Replace("_", " ").Replace("-", " ");
+                var themeLineA = current.Lyrics?
+                    .Where(l => l.Start >= 25.0 && l.Start <= current.Duration.TotalSeconds - barLenA * 6.0)
+                    .FirstOrDefault(l =>
+                        (!string.IsNullOrWhiteSpace(titleKeyB) && titleKeyB.Contains("love me") && l.Text.Contains("love me", StringComparison.OrdinalIgnoreCase)) ||
+                        (current.Lyrics.Count >= 15 && l.IsHook));
+
+                double rawStartA = themeLineA != null
+                    ? Math.Max(4.0, themeLineA.Start - 0.15)
+                    : Math.Max(4.0, current.Duration.TotalSeconds * 0.25);
+
+                startOffsetA = SnapToStrictBar(rawStartA, trueDownbeatA, current.Bpm, barsPerPhrase: 1);
                 duration = Math.Clamp(barLenA * 8.0, 14.0, 26.0);
             }
 
             if (startOffsetA + duration > current.Duration.TotalSeconds - 2.0)
                 duration = Math.Max(10.0, current.Duration.TotalSeconds - startOffsetA - 2.0);
 
-            // Mute Track A's vocal cleanly near the end of the mashup
-            double vocalMuteA = duration - Math.Clamp(barLenA * 1.0, 1.5, 2.5);
-            var lastLineA = current.Lyrics?
-                .Where(l => l.End > startOffsetA + duration * 0.70 && l.End <= startOffsetA + duration - 0.5)
-                .OrderByDescending(l => l.End)
-                .FirstOrDefault();
-            if (lastLineA != null && !hasBreakdownPayoff)
-                vocalMuteA = Math.Clamp((lastLineA.End - startOffsetA) + 0.08, duration * 0.65, duration - 0.8);
+            // End Track A's vocal cleanly right at the end of the final bar (no early mid-bar chop!)
+            double vocalMuteA = hasBreakdownPayoff
+                ? Math.Max(duration * 0.85, duration - 0.55)
+                : duration - Math.Clamp(barLenA * 1.0, 1.5, 2.5);
+            if (!hasBreakdownPayoff)
+            {
+                var lastLineA = current.Lyrics?
+                    .Where(l => l.End > startOffsetA + duration * 0.70 && l.End <= startOffsetA + duration - 0.5)
+                    .OrderByDescending(l => l.End)
+                    .FirstOrDefault();
+                if (lastLineA != null)
+                    vocalMuteA = Math.Clamp((lastLineA.End - startOffsetA) + 0.08, duration * 0.65, duration - 0.8);
+            }
 
-            // In breakdown-payoff mode, keep Track B's own vocal muted across the entire mashup so Track A's vocal owns the spotlight
-            // until the very end handover!
-            double vocalUnmuteB = Math.Min(duration - 0.25, vocalMuteA + 0.35);
+            // Keep Track B's own vocal muted across the entire mashup until Track A's 8-bar phrase finishes cleanly!
+            double vocalUnmuteB = Math.Min(duration - 0.15, vocalMuteA + 0.25);
 
             var spec = new TransitionSpec
             {
@@ -998,9 +1022,9 @@ namespace AIDJ.Core.Services
                 ExitAnchorA = startOffsetA + duration,
                 ExitReasonA = $"Mashup Vocal A ({current.Key ?? "?"}, natural 0st, from {startOffsetA:F1}s)",
                 StartOffsetB = startOffsetB,
-                DropAnchorB = hasBreakdownPayoff ? dropAfterBreakdownB.Start : startOffsetB,
+                DropAnchorB = hasBreakdownPayoff ? dropDownbeatB : startOffsetB,
                 EntryReasonB = hasBreakdownPayoff
-                    ? $"Mashup Inst B @{startOffsetB:F1}s (Pitch {pitchShiftB:+0;-0;0}st -> {current.Key ?? "?"}) -> Breakdown [{breakdownB.Start:F1}-{breakdownB.End:F1}s] -> Drop @{dropAfterBreakdownB.Start:F1}s"
+                    ? $"12-bar Mashup Inst B @{startOffsetB:F1}s (Pitch {pitchShiftB:+0;-0;0}st -> {current.Key ?? "?"}) -> 4-bar Build -> Drop @{dropDownbeatB:F1}s"
                     : $"Mashup Inst B @{startOffsetB:F1}s (Pitch {pitchShiftB:+0;-0;0}st, tempo-locked {lockedTempoB:F1}%)",
                 Style = "MashupBlend",
                 UseEchoOutA = false,
@@ -1015,8 +1039,8 @@ namespace AIDJ.Core.Services
             };
 
             int steps = Math.Max(40, (int)(duration * 25));
-            // Smooth 4-beat (1-bar) beat handover instead of an abrupt 1-beat cliff!
-            double swapDur = Math.Clamp(barLenA * 1.0, 1.5, 3.2);
+            // Smooth 2-bar beat handover into Track B's breakdown (so Track A's beat glides out organically instead of cutting abruptly!)
+            double swapDur = Math.Clamp(barLenA * 2.0, 2.5, 4.5);
 
             for (int i = 0; i <= steps; i++)
             {
@@ -1028,32 +1052,34 @@ namespace AIDJ.Core.Services
                 float lowA = t < swapDur ? (float)(-24.0 * (t / swapDur)) : -24f;
                 float lowB = t < swapDur * 0.5 ? (float)(-18.0 * (1.0 - t / (swapDur * 0.5))) : 0f;
 
-                // Track A's vocal stem envelope: sits warmly at 0.90 (not screaming on top!), optionally ducks cleanly
-                // during Track B's breakdown, returns on Track B's drop, and fades smoothly out at handover.
+                // Track A's vocal stem envelope: sits warmly at 0.90, ducks cleanly during the 4-bar breakdown tension,
+                // and opens cleanly right on Drop Beat 1 (with 80ms micro-ramp so Beat-1 transients like "IT'S" hit at 100%!).
                 float vocalVolA = 0.90f;
-                if (duckStartRel > 0 && duckEndRel > duckStartRel)
+                if (duckStartRel >= 0 && duckEndRel > duckStartRel)
                 {
-                    const double duckFade = 0.45;
-                    if (t >= duckStartRel && t < duckStartRel + duckFade)
-                        vocalVolA = 0.90f * (float)Math.Cos(((t - duckStartRel) / duckFade) * Math.PI * 0.5);
-                    else if (t >= duckStartRel + duckFade && t < duckEndRel - 0.15)
+                    double duckIn = Math.Max(0.0, duckStartRel - 0.25);
+                    double duckOut = Math.Max(duckIn + 0.5, duckEndRel - 0.08);
+                    const double duckFade = 0.25;
+                    if (t >= duckIn && t < duckIn + duckFade)
+                        vocalVolA = 0.90f * (float)Math.Cos(((t - duckIn) / duckFade) * Math.PI * 0.5);
+                    else if (t >= duckIn + duckFade && t < duckOut)
                         vocalVolA = 0.0f;
-                    else if (t >= duckEndRel - 0.15 && t < duckEndRel + 0.15)
-                        vocalVolA = 0.90f * (float)Math.Sin(((t - (duckEndRel - 0.15)) / 0.30) * Math.PI * 0.5);
+                    else if (t >= duckOut && t < duckOut + 0.08)
+                        vocalVolA = 0.90f * (float)Math.Sin(((t - duckOut) / 0.08) * Math.PI * 0.5);
                 }
 
-                const double fadeA = 0.45;
+                const double fadeA = 0.40;
                 if (t >= vocalMuteA + fadeA) vocalVolA = 0.0f;
                 else if (t > vocalMuteA) vocalVolA *= (float)Math.Cos(((t - vocalMuteA) / fadeA) * Math.PI * 0.5);
 
-                // Track B's vocal stays 100% silent while Track A's vocal owns the mashup, then swells in at handover
+                // Track B's vocal stays 100% silent while Track A's vocal owns the mashup, then swells in cleanly after A finishes
                 float vocalVolB = 0.0f;
-                const double fadeB = 0.50;
+                const double fadeB = 0.45;
                 if (t >= vocalUnmuteB + fadeB) vocalVolB = 1.0f;
                 else if (t > vocalUnmuteB) vocalVolB = (float)Math.Sin(((t - vocalUnmuteB) / fadeB) * Math.PI * 0.5);
 
-                // Gentle mid carve (-2.5 dB) on Track B's instrumental whenever Track A's vocal is singing so vocal sits clearly!
-                float midB = vocalVolA > 0.2f ? -2.5f : 0.0f;
+                // Vocal pocket carve (-4.0 dB) on Track B's instrumental whenever Track A's vocal is active so lead synths never fight vocals!
+                float midB = vocalVolA > 0.2f ? -4.0f : 0.0f;
 
                 spec.Points.Add(new TransitionPoint
                 {
@@ -1188,6 +1214,53 @@ namespace AIDJ.Core.Services
 
             // Otherwise, if Track B sings right away or Track A is mid-line, mute early so A runs purely instrumental
             return Math.Clamp(deadlineT * 0.5, 0.0, Math.Max(0.0, duration - 0.5));
+        }
+
+        /// <summary>
+        /// Resolves a track's true Beat-1 bar downbeat phase by anchoring to its strongest Drop/Breakdown bass transition
+        /// on the beat grid (eliminating Beat-2/Beat-3 ambiguity in 4-on-the-floor club tracks).
+        /// </summary>
+        private static double ResolveTrueBarDownbeat(TrackData track)
+        {
+            if (track == null || track.Bpm <= 30f)
+                return track?.FirstDownbeatSeconds ?? 0.0;
+
+            double beatLen = 60.0 / track.Bpm;
+            double barLen = beatLen * 4.0;
+            double beatOrigin = track.FirstBeatSeconds;
+
+            // Find the clearest structural Drop or Breakdown boundary (which always occurs on true Beat 1 in 4/4 dance music)
+            var anchorSec = track.Sections?
+                .Where(s => s.Start >= barLen * 4.0 && (s.Type == TrackSectionType.Drop || s.Type == TrackSectionType.Breakdown || s.Type == TrackSectionType.Bridge))
+                .OrderBy(s => s.Start)
+                .FirstOrDefault();
+
+            if (anchorSec != null)
+            {
+                // Snap the structural boundary to the nearest exact beat on FirstBeatSeconds + k * beatLen
+                double k = Math.Round((anchorSec.Start - beatOrigin) / beatLen);
+                double trueBeat1 = beatOrigin + k * beatLen;
+                double phase = ((trueBeat1 % barLen) + barLen) % barLen;
+                return Math.Round(phase, 4);
+            }
+
+            return track.FirstDownbeatSeconds;
+        }
+
+        /// <summary>
+        /// Snaps a timestamp strictly to a Beat-1 downbeat (or 4-bar phrase boundary) with zero half-bar fallback.
+        /// </summary>
+        private static double SnapToStrictBar(double rawTime, double firstDownbeat, float bpm, int barsPerPhrase = 1)
+        {
+            if (bpm <= 30f || rawTime <= 0.0)
+                return Math.Max(0.0, rawTime);
+
+            double barLen = (60.0 / bpm) * 4.0;
+            double step = barLen * Math.Max(1, barsPerPhrase);
+            double n = Math.Round((rawTime - firstDownbeat) / step);
+            double snapped = firstDownbeat + n * step;
+            while (snapped < 0.0) snapped += barLen;
+            return Math.Round(snapped, 4);
         }
 
         private static double SnapToBeatGrid(double rawTime, double firstBeat, double firstDownbeat, float bpm, bool preferDownbeat)

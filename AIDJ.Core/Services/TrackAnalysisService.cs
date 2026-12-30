@@ -86,13 +86,19 @@ namespace AIDJ.Core.Services
                 ? container.ExitCandidates[0].Time
                 : FindMixOutPointBeatAware(container.Map, container.Bpm, durationSecs);
 
+            double verifiedDownbeat = ResolveTrueBarDownbeat(
+                container.FirstBeatSeconds,
+                container.FirstDownbeatSeconds,
+                container.Bpm,
+                container.Sections);
+
             return new TrackData
             {
                 Title = title,
                 Artist = artist,
                 Bpm = container.Bpm,
                 FirstBeatSeconds = container.FirstBeatSeconds,
-                FirstDownbeatSeconds = container.FirstDownbeatSeconds,
+                FirstDownbeatSeconds = verifiedDownbeat,
                 Key = container.Key,
                 Path = filePath,
                 Duration = TimeSpan.FromSeconds(durationSecs),
@@ -105,6 +111,34 @@ namespace AIDJ.Core.Services
                 ExitCandidates = container.ExitCandidates ?? new List<MixCandidatePoint>(),
                 EntryCandidates = container.EntryCandidates ?? new List<MixCandidatePoint>()
             };
+        }
+
+        /// <summary>
+        /// Cross-checks FirstDownbeatSeconds against the track's own structural Drop/Breakdown boundaries
+        /// on the exact beat grid (FirstBeatSeconds + k * beatLen) so Beat-2/Beat-3 ambiguity in 4-on-the-floor
+        /// tracks never shifts transitions off Beat 1.
+        /// </summary>
+        public static double ResolveTrueBarDownbeat(double firstBeatSeconds, double firstDownbeatSeconds, float bpm, List<TrackSection> sections)
+        {
+            if (bpm <= 30f || sections == null || sections.Count == 0)
+                return firstDownbeatSeconds;
+
+            double beatLen = 60.0 / bpm;
+            double barLen = beatLen * 4.0;
+
+            var anchorSec = sections
+                .Where(s => s.Start >= barLen * 4.0 &&
+                            (s.Type == TrackSectionType.Drop || s.Type == TrackSectionType.Breakdown || s.Type == TrackSectionType.Bridge))
+                .OrderBy(s => s.Start)
+                .FirstOrDefault();
+
+            if (anchorSec == null)
+                return firstDownbeatSeconds;
+
+            double k = Math.Round((anchorSec.Start - firstBeatSeconds) / beatLen);
+            double trueBeat1 = firstBeatSeconds + k * beatLen;
+            double phase = ((trueBeat1 % barLen) + barLen) % barLen;
+            return Math.Round(phase, 4);
         }
 
         private void GenerateFullAnalysis(string filePath, string artist, string title, double durationSeconds, AnalysisContainer existing = null)
