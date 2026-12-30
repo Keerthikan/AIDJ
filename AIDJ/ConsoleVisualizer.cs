@@ -19,6 +19,11 @@ namespace AIDJ
                 // Jump to 10 seconds before the planned structural Mix Start on the current track
                 engine.JumpToPreMixOut(10.0);
             }
+            else if (key.Key == ConsoleKey.C)
+            {
+                // CDJ CUE Button: tap NextTrack's signature hook/cue point live in tempo over CurrentTrack!
+                engine.TriggerLiveCueStab();
+            }
             else if (key.Key == ConsoleKey.L)
             {
                 // Hvis L trykkes lige efter en overgang (f.eks. inden for 40s inde i den nye sang, eller på sidste sang hvor NextTrack er null),
@@ -112,6 +117,7 @@ namespace AIDJ
                 string confColor = compatibility > 0.8 ? GRN : YEL;
                 sb.AppendLine($"MIX CONFIDENCE: {confColor}{(compatibility * 100):F0}% ({(isHarmonic ? "Harmonic Match" : "Phrase/Drop Aligned")}){RST}{CLR}");
             }
+            sb.AppendLine($"CONTROLS:  [J] Jump to Mix  |  [C] CDJ CUE Stab  |  [L] Log Transition{CLR}");
             sb.Append($"========================================================================={CLR}\x1b[J");
 
             Console.Write(sb.ToString());

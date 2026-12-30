@@ -19,8 +19,10 @@ namespace AIDJ
             bool simulate = args != null && args.Any(a => a.Equals("--simulate", StringComparison.OrdinalIgnoreCase));
             bool renderTransitions = args != null && args.Any(a => a.Equals("--render-transitions", StringComparison.OrdinalIgnoreCase));
             bool syncLyrics = args != null && args.Any(a => a.Equals("--sync-lyrics", StringComparison.OrdinalIgnoreCase));
+            bool wordplayDemo = args != null && args.Any(a => a.Equals("--wordplay-demo", StringComparison.OrdinalIgnoreCase));
+            bool mashupDemo = args != null && args.Any(a => a.Equals("--mashup-demo", StringComparison.OrdinalIgnoreCase));
             bool useAiPlanner = args != null && args.Any(a => a.Equals("--ai-planner", StringComparison.OrdinalIgnoreCase));
-            bool headless = simulate || renderTransitions || syncLyrics;
+            bool headless = simulate || renderTransitions || syncLyrics || wordplayDemo || mashupDemo;
             var pathArgs = args?.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToArray() ?? Array.Empty<string>();
 
             if (!headless && !Console.IsOutputRedirected)
@@ -72,6 +74,18 @@ namespace AIDJ
 
                 if (headless)
                 {
+                    if (mashupDemo)
+                    {
+                        string mDir = Path.Combine(Path.GetDirectoryName(libraryPath) ?? Directory.GetCurrentDirectory(), "RenderedTransitions");
+                        RunMashupDemo(library, mDir);
+                        return;
+                    }
+                    if (wordplayDemo)
+                    {
+                        string wpDir = Path.Combine(Path.GetDirectoryName(libraryPath) ?? Directory.GetCurrentDirectory(), "RenderedTransitions");
+                        RunWordplayDemo(library, wpDir);
+                        return;
+                    }
                     string renderDir = renderTransitions
                         ? Path.Combine(Path.GetDirectoryName(libraryPath) ?? Directory.GetCurrentDirectory(), "RenderedTransitions")
                         : null;
@@ -147,6 +161,60 @@ namespace AIDJ
             finally
             {
                 Bass.Free();
+            }
+        }
+
+        private static void RunMashupDemo(List<TrackData> library, string renderOutputDir)
+        {
+            Console.WriteLine("\n================ ACAPELLA-OVER-BEAT MASHUP DEMO ================");
+            var godsPlan = library.FirstOrDefault(t => t.Title.Contains("God", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(t.Path).Contains("God", StringComparison.OrdinalIgnoreCase));
+            var loveMe = library.FirstOrDefault(t => t.Title.Contains("Love Me", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(t.Path).Contains("Love_Me", StringComparison.OrdinalIgnoreCase));
+
+            if (godsPlan == null || loveMe == null)
+            {
+                Console.WriteLine("Could not find 'Gods Plan' and 'Love Me' in MusicLibrary.");
+                return;
+            }
+
+            Directory.CreateDirectory(renderOutputDir);
+            var spec = HeuristicTransitionPlanner.PlanMashupBlend(godsPlan, loveMe);
+            Console.WriteLine($"  Track A (Acapella): {godsPlan.Title} (BPM={godsPlan.Bpm:F1}) @ StartA={spec.StartOffsetA:F2}s");
+            Console.WriteLine($"  Track B (Beat):     {loveMe.Title} (BPM={loveMe.Bpm:F1}) @ StartB={spec.StartOffsetB:F2}s");
+            Console.WriteLine($"  Duration: {spec.DurationSeconds:F2}s | MuteA=@{spec.VocalMuteOffsetSeconds:F2}s | UnmuteB=@{spec.VocalUnmuteOffsetBSeconds:F2}s");
+
+            string wavPath = Path.Combine(renderOutputDir, "mashup_01_Gods_Plan_x_JMSN_Love_Me.wav");
+            bool ok = TransitionRenderer.RenderToWav(godsPlan, loveMe, spec, wavPath, leadInSec: 4.0, leadOutSec: 6.0);
+            Console.WriteLine(ok ? $"  🎵 Rendered WAV: {wavPath}" : $"  ❌ Failed: {wavPath}");
+        }
+
+        private static void RunWordplayDemo(List<TrackData> library, string renderOutputDir)
+        {
+            Console.WriteLine("\n================ WORDPLAY & CALL-AND-RESPONSE DJ DEMO ================");
+            var bridges = WordplayMatcher.FindTopLibraryBridges(library, maxResults: 3);
+            if (bridges.Count == 0)
+            {
+                Console.WriteLine("No strong wordplay bridges found in library.");
+                return;
+            }
+
+            Directory.CreateDirectory(renderOutputDir);
+            int idx = 1;
+            foreach (var bridge in bridges)
+            {
+                var spec = HeuristicTransitionPlanner.PlanWordplayInterplay(bridge);
+                Console.WriteLine($"\n--- Wordplay #{idx}: {bridge.TrackA.Title}  -->  {bridge.TrackB.Title} ---");
+                Console.WriteLine($"  Bridge Phrase: \"{bridge.SharedPhrase}\" (Score={bridge.Score:F2})");
+                Console.WriteLine($"  BPM: {bridge.TrackA.Bpm:F1} -> {bridge.TrackB.Bpm:F1} | Key: {bridge.TrackA.Key} -> {bridge.TrackB.Key}");
+                Console.WriteLine($"  Call   (A @{bridge.LineA.Start:F1}-{bridge.LineA.End:F1}s): \"{bridge.LineA.Text}\"");
+                Console.WriteLine($"  Answer (B @{bridge.LineB.Start:F1}-{bridge.LineB.End:F1}s): \"{bridge.LineB.Text}\"");
+                Console.WriteLine($"  Plan: StartA={spec.StartOffsetA:F2}s | StartB={spec.StartOffsetB:F2}s | Dur={spec.DurationSeconds:F2}s | MuteA=@{spec.VocalMuteOffsetSeconds:F2}s | UnmuteB=@{spec.VocalUnmuteOffsetBSeconds:F2}s");
+
+                string safeA = SanitizeFileName(bridge.TrackA.Title);
+                string safeB = SanitizeFileName(bridge.TrackB.Title);
+                string wavPath = Path.Combine(renderOutputDir, $"wordplay_{idx:D2}_{safeA}_to_{safeB}.wav");
+                bool ok = TransitionRenderer.RenderToWav(bridge.TrackA, bridge.TrackB, spec, wavPath, leadInSec: 4.0, leadOutSec: 5.0);
+                Console.WriteLine(ok ? $"  🎵 Rendered WAV: {wavPath}" : $"  ❌ Failed: {wavPath}");
+                idx++;
             }
         }
 
@@ -249,7 +317,12 @@ namespace AIDJ
                 Console.WriteLine($"\n--- Transition #{step}: {current.Title}  -->  {next.Title} ---");
                 Console.WriteLine($"  BPM: {current.Bpm:F1} -> {next.Bpm:F1} (effDiff={effBpmDiff:F1}, TempoB: {tempoStart:+0.0;-0.0;0.0}% -> {tempoEnd:+0.0;-0.0;0.0}%)");
                 Console.WriteLine($"  Key: {current.Key ?? "?"} -> {next.Key ?? "?"} (HarmonicNeighbor={harmonic}, HarmonicMerge={dbg?.HarmonicMerge}) | Energy: {current.Energy:F2} -> {next.Energy:F2}");
-                Console.WriteLine($"  Style: {spec.Style} | Duration: {spec.DurationSeconds:F2}s | VocalStemMuteA: {(spec.UseVocalStemMuteA ? $"@{spec.VocalMuteOffsetSeconds:F2}s" : "Off")}");
+                Console.WriteLine($"  Style: {spec.Style} | Duration: {spec.DurationSeconds:F2}s | VocalStemMuteA: {(spec.UseVocalStemMuteA ? $"@{spec.VocalMuteOffsetSeconds:F2}s" : "Off")} | CUE Taps: {spec.CueTriggersB?.Count ?? 0}");
+                if (spec.CueTriggersB != null && spec.CueTriggersB.Count > 0)
+                {
+                    Console.WriteLine($"  CDJ CUE Tease: srcB={spec.CueTriggersB[0].CueOffsetBSeconds:F1}s ({(spec.CueTriggersB[0].UseVocalStemOnly ? "VocalStem" : "Full")}) @ " +
+                                      string.Join(", ", spec.CueTriggersB.Select(c => $"{c.TriggerAtSeconds:F2}s({c.HoldDurationSeconds:F2}s)")));
+                }
                 Console.WriteLine($"  Track A (Out): StartOffsetA={spec.StartOffsetA:F2}s -> ExitAnchorA={spec.ExitAnchorA:F2}s / {current.Duration.TotalSeconds:F1}s ({spec.ExitReasonA})");
                 Console.WriteLine($"  Track B (In):  StartOffsetB={spec.StartOffsetB:F2}s -> DropAnchorB={spec.DropAnchorB:F2}s / {next.Duration.TotalSeconds:F1}s ({spec.EntryReasonB})");
                 Console.WriteLine($"  BeatGrid:      A(beat1={current.FirstBeatSeconds:F3}s, bar1={current.FirstDownbeatSeconds:F3}s) | B(beat1={next.FirstBeatSeconds:F3}s, bar1={next.FirstDownbeatSeconds:F3}s)");

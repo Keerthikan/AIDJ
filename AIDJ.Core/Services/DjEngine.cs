@@ -161,5 +161,62 @@ namespace AIDJ.Core.Services
             long bytes = Bass.ChannelSeconds2Bytes(CurrentHandle, target);
             Bass.ChannelSetPosition(CurrentHandle, bytes);
         }
+
+        /// <summary>
+        /// Fires a live Pioneer CDJ-style CUE button stab from NextTrack's signature hook/cue point
+        /// (tempo-matched to CurrentTrack, high-passed @200Hz so kicks don't clash) for ~1.2 beats!
+        /// </summary>
+        public void TriggerLiveCueStab()
+        {
+            if (NextTrack == null || string.IsNullOrEmpty(NextTrack.Path))
+                return;
+
+            double cueOffset = PlannedTransition?.CueTriggersB?.FirstOrDefault()?.CueOffsetBSeconds
+                               ?? NextTrack.Lyrics?.FirstOrDefault(l => l.IsHook)?.Start
+                               ?? PlannedTransition?.StartOffsetB
+                               ?? NextTrack.MixInPoint;
+
+            double beatSec = CurrentTrack != null && CurrentTrack.Bpm > 30 ? 60.0 / CurrentTrack.Bpm : 0.5;
+            int holdMs = (int)Math.Clamp(beatSec * 1.2 * 1000.0, 350.0, 1100.0);
+            float tempoDelta = (PlannedTransition?.Points?.FirstOrDefault()?.TempoPercentB ?? 100f) - 100f;
+
+            string path = NextTrack.Path;
+            _ = System.Threading.Tasks.Task.Run(async () =>
+            {
+                int h = CreateTempoCapableStream(path);
+                if (h == 0) return;
+
+                try
+                {
+                    if (cueOffset > 0)
+                        Bass.ChannelSetPosition(h, Bass.ChannelSeconds2Bytes(h, cueOffset));
+
+                    Bass.ChannelSetAttribute(h, ChannelAttribute.Tempo, tempoDelta);
+                    Bass.ChannelSetAttribute(h, ChannelAttribute.Volume, 0.85f);
+
+                    int hp = Bass.ChannelSetFX(h, EffectType.BQF, 1);
+                    if (hp != 0)
+                    {
+                        Bass.FXSetParameters(hp, new BQFParameters
+                        {
+                            lFilter = BQFType.HighPass,
+                            fCenter = 220f,
+                            fGain = 0f,
+                            fBandwidth = 1f
+                        });
+                    }
+
+                    Bass.ChannelPlay(h);
+                    await System.Threading.Tasks.Task.Delay(holdMs);
+                    Bass.ChannelSlideAttribute(h, ChannelAttribute.Volume, 0f, 45);
+                    await System.Threading.Tasks.Task.Delay(60);
+                }
+                finally
+                {
+                    Bass.ChannelStop(h);
+                    Bass.StreamFree(h);
+                }
+            });
+        }
     }
 }

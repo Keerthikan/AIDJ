@@ -40,16 +40,24 @@ Launch parallel `research` subagents, assigning **2 to 3 WAV files per subagent*
 
 For each transition, evaluate:
 
-1. **Overall Score (1–10)** — Be strict:
-   - `8.5–10`: Genuinely club-ready, natural phrasing, tight lock, no distracting flaws.
-   - `7.0–8.0`: Good / usable, minor phrasing, loudness, or tail nitpicks.
-   - `5.0–6.5`: Passable idea, but noticeable energy dip, rushed cut, or clutter.
-   - `1.0–4.5`: Broken (trainwreck, vocal clash, mid-word chop, music-video skit, or dead drop).
+1. **Overall Score (1–10)** — Be **ruthlessly strict** (calibrated directly to the user's real ears — NEVER inflate scores!):
+   - **Human Ground-Truth Calibration Anchors:**
+     - Tonally clean, harmonically matched blend that cues into an awkward/late section of Track B (`Mwaki -> One Kiss @151s`) = **`6.0 / 10`** (NOT 7+).
+     - Beatmatched blend with noticeable energy mismatch during fade (`Move -> One Kiss`) = **`4.5–5.0 / 10`** (NOT 7–8!).
+     - Raw/dry ONNX acapella pasted abruptly onto another track with an energy/tonal cliff (`mashup_01`) = **`3.0 / 10`** (NOT 6.5!).
+     - Off-by-bars cue or broken wordplay (`Vossi Bop -> In Da Club`) = **`1.5–2.5 / 10`**.
+   - **Scale:**
+     - `8.5–10`: Indistinguishable from a real pro DJ set — seamless energy, zero stem/bleed artifacts, natural phrasing, genuine musical magic.
+     - `7.0–8.0`: Truly club-ready and natural — smooth energy curve, zero awkward seams.
+     - `5.0–6.5`: Listenable / decent idea, minor flaws only.
+     - `3.0–4.5`: Sounds like a rough bootleg, pasted stems, energy mismatch, or abrupt cut.
+     - `1.0–2.5`: Broken trainwreck, vocal collision, or wrong cue point.
 2. **Beatmatching & Phase-Lock:** Are kicks/snares locked on the beat grid or flamming/drifting? Does a tempo ramp drift while both tracks' drums are still playing?
 3. **Phrasing & Musicality (8/16-Bar Structure):** Does Track A exit after a *completed* musical phrase/chorus (not mid-hook)? Does Track B enter on a real musical downbeat (not mid-verse or a music-video skit)?
 4. **Vocal Clash & Stem Quality:** Any vocal-on-vocal clash, mid-word chop, or audible ONNX stem artifacts/bleed?
-5. **3-Band EQ, Bass-Swap & Loudness (LUFS):** Clean low-end handoff without bass mud or an energy/loudness cliff?
-6. **Top 1–2 Concrete Fixes:** Tie each flaw to the exact code/data lever (`TransitionPlanning.cs`, `BeatGridAnalyzer.cs`, `StemService.cs`, `TransitionRenderer.cs`, `TransitionService.cs`, or bad MP3 source).
+5. **3-Band EQ, Bass-Swap & Energy/Loudness Match (LUFS):** Clean low-end handoff without bass mud, AND does the **energy/density** match smoothly across the fade (no sudden energy mismatch, thin gap, or abrupt drop)?
+6. **Creative DJ Craft (Instrumental Loop Runway, Wordplay & Interplay):** Does the transition use a clean instrumental loop/pocket to let the new beat breathe before vocals enter, or create genuine call-and-response/wordplay? Penalize transitions that force vocals to collide instead of looping Track B's instrumental first.
+7. **Top 1–2 Concrete Fixes:** Tie each flaw to the exact code/data lever (`TransitionPlanning.cs`, `BeatGridAnalyzer.cs`, `StemService.cs`, `TransitionRenderer.cs`, `TransitionService.cs`, `GeminiTransitionPlanner.cs`, or bad MP3 source).
 
 ### 5. Synthesize the Report
 

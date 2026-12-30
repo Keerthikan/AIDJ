@@ -49,6 +49,37 @@ namespace AIDJ.Core.Services
                 audioSnappedMuteRelT = Math.Clamp(snappedInWav - actualLeadIn, 0.0, Math.Max(0.0, transDur - 0.35));
             }
 
+            // Optional ONNX 2-stem separation on Track B's transition window (for WordplayInterplay vocal gate & instrumental loop!)
+            double bEstPlayDur = (transDur + leadOutSec) * 1.15 + 0.5;
+            bool hasLoopB = spec.LoopLengthBSeconds > 0.5 && spec.LoopRepeatCountB > 0;
+            StemService.StemPair stemsB = (spec.UseVocalStemGateB || hasLoopB)
+                ? StemService.GetOrCreateWindowStems(trackB.Path, Math.Max(0.0, spec.StartOffsetB), bEstPlayDur)
+                : default;
+
+            // Preload seamless Track B 2-bar instrumental loop buffer (tempo-locked to Track A, click-free 15ms seam crossfade!)
+            float[] loopInstBufB = null;
+            double loopTotalDurationSec = 0.0;
+            if (hasLoopB)
+            {
+                float lockedTempoDeltaB = (spec.Points.FirstOrDefault()?.TempoPercentB ?? 100f) - 100f;
+                double tempoScale = 1.0 + lockedTempoDeltaB / 100.0;
+                double oneLoopRenderSec = spec.LoopLengthBSeconds / Math.Max(0.5, tempoScale);
+                loopTotalDurationSec = oneLoopRenderSec * spec.LoopRepeatCountB;
+                string loopSrcPath = stemsB.IsAvailable ? stemsB.InstrumentalWavPath : trackB.Path;
+                double loopReadStart = stemsB.IsAvailable ? 0.0 : Math.Max(0.0, spec.StartOffsetB);
+                loopInstBufB = LoadSeamlessLoopBuffer(loopSrcPath, loopReadStart, oneLoopRenderSec, lockedTempoDeltaB);
+            }
+
+            // Preload compact CDJ CUE-button sample buffer from Track B (optional ONNX vocal stem for clean acapella stabs!)
+            float[] cueSampleBuf = null;
+            if (spec.CueTriggersB != null && spec.CueTriggersB.Count > 0)
+            {
+                var firstCue = spec.CueTriggersB[0];
+                double maxHold = spec.CueTriggersB.Max(c => c.HoldDurationSeconds) + 0.3;
+                float cueTempoDelta = (spec.Points.FirstOrDefault()?.TempoPercentB ?? 100f) - 100f;
+                cueSampleBuf = LoadCueSampleBuffer(trackB.Path, firstCue.CueOffsetBSeconds, maxHold, firstCue.UseVocalStemOnly, cueTempoDelta);
+            }
+
             // Measure active-body loudness (RMS/dBFS) of Track A & Track B to compute bounded Auto-Gain trim (±6 dB max)
             // so Track A and Track B sit at matching perceived club loudness with zero energy cliff!
             float gainTrimA = ComputeAutoGainTrim(trackA.Path, targetRms: 0.19f);
@@ -60,20 +91,29 @@ namespace AIDJ.Core.Services
             int srcAVoc = stemsA.IsAvailable
                 ? Bass.CreateStream(stemsA.VocalsWavPath, 0, 0, BassFlags.Decode | BassFlags.Float)
                 : 0;
-            int srcBDecode = Bass.CreateStream(trackB.Path, 0, 0, BassFlags.Decode | BassFlags.Float);
+            int srcBDecode = stemsB.IsAvailable
+                ? Bass.CreateStream(stemsB.InstrumentalWavPath, 0, 0, BassFlags.Decode | BassFlags.Float)
+                : Bass.CreateStream(trackB.Path, 0, 0, BassFlags.Decode | BassFlags.Float);
+            int srcBVocDecode = stemsB.IsAvailable
+                ? Bass.CreateStream(stemsB.VocalsWavPath, 0, 0, BassFlags.Decode | BassFlags.Float)
+                : 0;
             if (srcA == 0 || srcBDecode == 0)
             {
                 if (srcA != 0) Bass.StreamFree(srcA);
                 if (srcAVoc != 0) Bass.StreamFree(srcAVoc);
                 if (srcBDecode != 0) Bass.StreamFree(srcBDecode);
+                if (srcBVocDecode != 0) Bass.StreamFree(srcBVocDecode);
                 return false;
             }
 
             int srcB = BassFx.TempoCreate(srcBDecode, BassFlags.Decode | BassFlags.FxFreeSource);
-            if (srcB == 0)
+            if (srcB == 0) srcB = srcBDecode;
+
+            int srcBVoc = 0;
+            if (srcBVocDecode != 0)
             {
-                // Fallback without tempo if TempoCreate fails
-                srcB = srcBDecode;
+                srcBVoc = BassFx.TempoCreate(srcBVocDecode, BassFlags.Decode | BassFlags.FxFreeSource);
+                if (srcBVoc == 0) srcBVoc = srcBVocDecode;
             }
 
             try
@@ -82,7 +122,7 @@ namespace AIDJ.Core.Services
                 {
                     Bass.ChannelSetPosition(srcA, Bass.ChannelSeconds2Bytes(srcA, startA));
                 }
-                if (spec.StartOffsetB > 0)
+                if (!stemsB.IsAvailable && spec.StartOffsetB > 0)
                 {
                     Bass.ChannelSetPosition(srcB, Bass.ChannelSeconds2Bytes(srcB, spec.StartOffsetB));
                 }
@@ -97,6 +137,8 @@ namespace AIDJ.Core.Services
                 ChannelInfo infoAVoc = default;
                 if (srcAVoc != 0) Bass.ChannelGetInfo(srcAVoc, out infoAVoc);
                 Bass.ChannelGetInfo(srcB, out var infoB);
+                ChannelInfo infoBVoc = default;
+                if (srcBVoc != 0) Bass.ChannelGetInfo(srcBVoc, out infoBVoc);
 
                 int chunkFrames = (int)(SampleRate * ChunkSeconds);
                 int chunkSamples = chunkFrames * Channels;
@@ -119,6 +161,7 @@ namespace AIDJ.Core.Services
                     float volA = 1.0f;
                     float vocalVolA = 1.0f;
                     float volB = 0.0f;
+                    float vocalVolB = 1.0f;
 
                     if (inTransition)
                     {
@@ -142,6 +185,23 @@ namespace AIDJ.Core.Services
                             if (fxMidA != 0) Bass.FXSetParameters(fxMidA, midA);
                             if (fxLowB != 0) Bass.FXSetParameters(fxLowB, lowB);
                             if (fxMidB != 0) Bass.FXSetParameters(fxMidB, midB);
+
+                            // Gentle HighShelf de-harshing (-3.0 dB @ 4800 Hz) on isolated ONNX vocal stem
+                            // so separated vocals sound warm and glued instead of thin/metallic!
+                            if (srcAVoc != 0)
+                            {
+                                int fxDeharsh = Bass.ChannelSetFX(srcAVoc, EffectType.BQF, 1);
+                                if (fxDeharsh != 0)
+                                {
+                                    Bass.FXSetParameters(fxDeharsh, new BQFParameters
+                                    {
+                                        lFilter = BQFType.HighShelf,
+                                        fCenter = 4800f,
+                                        fGain = -3.0f,
+                                        fS = 0.7f
+                                    });
+                                }
+                            }
                         }
                         else
                         {
@@ -152,6 +212,7 @@ namespace AIDJ.Core.Services
                         }
 
                         Bass.ChannelSetAttribute(srcB, ChannelAttribute.Tempo, pt.TempoPercentB - 100f);
+                        if (srcBVoc != 0) Bass.ChannelSetAttribute(srcBVoc, ChannelAttribute.Tempo, pt.TempoPercentB - 100f);
                         volA = pt.VolumeA;
                         if (stemsA.IsAvailable && spec.UseVocalStemMuteA)
                         {
@@ -168,6 +229,7 @@ namespace AIDJ.Core.Services
                             vocalVolA = pt.VocalVolA;
                         }
                         volB = pt.VolumeB;
+                        vocalVolB = pt.VocalVolB;
                     }
                     else if (inLeadOut)
                     {
@@ -183,11 +245,15 @@ namespace AIDJ.Core.Services
                         double glideP = Math.Clamp(leadOutT / postExitTempoGlideSec, 0.0, 1.0);
                         float currentTempoDelta = (float)(endTempoDeltaB * (1.0 - glideP));
                         Bass.ChannelSetAttribute(srcB, ChannelAttribute.Tempo, currentTempoDelta);
+                        if (srcBVoc != 0) Bass.ChannelSetAttribute(srcBVoc, ChannelAttribute.Tempo, currentTempoDelta);
 
                         volA = 0.0f;
                         vocalVolA = 0.0f;
                         volB = 1.0f;
+                        vocalVolB = 1.0f;
                     }
+
+                    bool inLoopPhaseB = inTransition && loopInstBufB != null && (t - actualLeadIn) < loopTotalDurationSec;
 
                     float[] bufA = (inLeadIn || inTransition)
                         ? ReadResampledStereoChunk(srcA, infoA, chunkFrames)
@@ -195,19 +261,79 @@ namespace AIDJ.Core.Services
                     float[] bufAVoc = (srcAVoc != 0 && (inLeadIn || inTransition))
                         ? ReadResampledStereoChunk(srcAVoc, infoAVoc, chunkFrames)
                         : null;
-                    float[] bufB = (inTransition || inLeadOut)
+                    // While Track B is looping its instrumental runway, DO NOT advance srcB / srcBVoc!
+                    // The moment the loop releases, srcB + srcBVoc start playing from exact StartOffsetB on the 1-beat!
+                    float[] bufB = (!inLoopPhaseB && (inTransition || inLeadOut))
                         ? ReadResampledStereoChunk(srcB, infoB, chunkFrames)
                         : null;
+                    float[] bufBVoc = (!inLoopPhaseB && srcBVoc != 0 && (inTransition || inLeadOut))
+                        ? ReadResampledStereoChunk(srcBVoc, infoBVoc, chunkFrames)
+                        : null;
+
+                    int loopFrames = loopInstBufB != null ? loopInstBufB.Length / Channels : 0;
 
                     for (int i = 0; i < chunkSamples; i++)
                     {
                         float sampleA = (bufA != null && i < bufA.Length) ? bufA[i] : 0f;
                         float sampleAVoc = (bufAVoc != null && i < bufAVoc.Length) ? bufAVoc[i] : 0f;
-                        float sampleB = (bufB != null && i < bufB.Length) ? bufB[i] : 0f;
+                        float sampleB;
+                        float sampleBVoc;
 
-                        float mixA = ((sampleA * volA) + (sampleAVoc * volA * vocalVolA)) * gainTrimA;
-                        float mixB = (sampleB * volB) * gainTrimB;
-                        float s = SoftLimitMaster(mixA + mixB);
+                        if (inLoopPhaseB && loopFrames > 0)
+                        {
+                            int frameInChunk = i / Channels;
+                            int ch = i % Channels;
+                            double frameRelT = (t - actualLeadIn) + ((double)frameInChunk / SampleRate);
+                            int loopFrameIdx = ((int)(frameRelT * SampleRate)) % loopFrames;
+                            if (loopFrameIdx < 0) loopFrameIdx = 0;
+                            // Attenuate bass slightly during first half of loop so Track A's bass owns the floor until bass-swap
+                            float loopLevel = frameRelT < loopTotalDurationSec * 0.5 ? 0.72f : 0.90f;
+                            sampleB = loopInstBufB[loopFrameIdx * Channels + ch] * loopLevel;
+                            sampleBVoc = 0f;
+                        }
+                        else
+                        {
+                            sampleB = (bufB != null && i < bufB.Length) ? bufB[i] : 0f;
+                            sampleBVoc = (bufBVoc != null && i < bufBVoc.Length) ? bufBVoc[i] : 0f;
+                        }
+
+                        float cueMix = 0f;
+                        if (inTransition && cueSampleBuf != null && spec.CueTriggersB != null && spec.CueTriggersB.Count > 0)
+                        {
+                            int frameInChunk = i / Channels;
+                            int ch = i % Channels;
+                            double frameRelT = (t - actualLeadIn) + ((double)frameInChunk / SampleRate);
+
+                            for (int k = 0; k < spec.CueTriggersB.Count; k++)
+                            {
+                                var trig = spec.CueTriggersB[k];
+                                if (frameRelT >= trig.TriggerAtSeconds && frameRelT < trig.TriggerAtSeconds + trig.HoldDurationSeconds)
+                                {
+                                    double localT = frameRelT - trig.TriggerAtSeconds;
+                                    int sampleIdx = ((int)(localT * SampleRate)) * Channels + ch;
+                                    if (sampleIdx >= 0 && sampleIdx < cueSampleBuf.Length)
+                                    {
+                                        // Smooth 12ms attack / 35ms release envelope for click-free CDJ CUE taps
+                                        float env = 1.0f;
+                                        if (localT < 0.012) env = (float)(localT / 0.012);
+                                        else if (localT > trig.HoldDurationSeconds - 0.035)
+                                            env = (float)Math.Max(0.0, (trig.HoldDurationSeconds - localT) / 0.035);
+
+                                        cueMix += cueSampleBuf[sampleIdx] * env * trig.Gain * gainTrimB;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+
+                        // In MashupBlend mode, Track A's vocal stem runs INDEPENDENTLY of Track A's instrumental volume
+                        // (so Track A's beat can cut to 0 while Track A's acapella rides at 100% over Track B's beat!).
+                        float vocGainA = spec.Style == "MashupBlend"
+                            ? (inLeadIn ? 1.0f : vocalVolA)
+                            : (volA * vocalVolA);
+                        float mixA = ((sampleA * volA) + (sampleAVoc * vocGainA)) * gainTrimA;
+                        float mixB = ((sampleB * volB) + (sampleBVoc * volB * vocalVolB)) * gainTrimB;
+                        float s = SoftLimitMaster(mixA + mixB + cueMix);
 
                         short pcm16 = (short)(s * 32767f);
                         writer.Write(pcm16);
@@ -223,6 +349,141 @@ namespace AIDJ.Core.Services
                 Bass.StreamFree(srcA);
                 if (srcAVoc != 0) Bass.StreamFree(srcAVoc);
                 Bass.StreamFree(srcB);
+                if (srcBVoc != 0) Bass.StreamFree(srcBVoc);
+            }
+        }
+
+        /// <summary>
+        /// Decodes a tempo-locked stereo 44.1kHz instrumental loop buffer from Track B with a 15ms raised-cosine
+        /// crossfade at the loop seam so it repeats cleanly like a Pioneer CDJ Auto-Loop with zero clicks.
+        /// </summary>
+        private static float[] LoadSeamlessLoopBuffer(string sourcePath, double readStartSec, double loopSeconds, float tempoDeltaPercent)
+        {
+            int dec = Bass.CreateStream(sourcePath, 0, 0, BassFlags.Decode | BassFlags.Float);
+            if (dec == 0) return null;
+
+            int handle = dec;
+            if (Math.Abs(tempoDeltaPercent) > 0.1f)
+            {
+                int tempoH = BassFx.TempoCreate(dec, BassFlags.Decode | BassFlags.FxFreeSource);
+                if (tempoH != 0)
+                {
+                    handle = tempoH;
+                    Bass.ChannelSetAttribute(handle, ChannelAttribute.Tempo, tempoDeltaPercent);
+                }
+            }
+
+            try
+            {
+                if (readStartSec > 0.0)
+                    Bass.ChannelSetPosition(handle, Bass.ChannelSeconds2Bytes(handle, readStartSec));
+
+                // Gentle HighPass @160Hz on the loop so Track A's sub-bass stays clean until the bass-swap
+                int hp = Bass.ChannelSetFX(handle, EffectType.BQF, 1);
+                if (hp != 0)
+                {
+                    Bass.FXSetParameters(hp, new BQFParameters
+                    {
+                        lFilter = BQFType.HighPass,
+                        fCenter = 160f,
+                        fGain = 0f,
+                        fBandwidth = 1f
+                    });
+                }
+
+                Bass.ChannelGetInfo(handle, out var info);
+                int loopFrames = Math.Max(1, (int)Math.Round(loopSeconds * SampleRate));
+                int xfadeFrames = Math.Min(loopFrames / 8, (int)(SampleRate * 0.015)); // 15ms seam crossfade
+                float[] raw = ReadResampledStereoChunk(handle, info, loopFrames + xfadeFrames);
+
+                float[] loop = new float[loopFrames * Channels];
+                Array.Copy(raw, 0, loop, 0, loop.Length);
+
+                // Blend the extra tail into the start of the loop for a click-free wrap-around
+                for (int f = 0; f < xfadeFrames; f++)
+                {
+                    float alpha = (float)f / xfadeFrames; // 0 -> 1
+                    for (int ch = 0; ch < Channels; ch++)
+                    {
+                        float startSample = loop[f * Channels + ch];
+                        float tailSample = raw[(loopFrames + f) * Channels + ch];
+                        loop[f * Channels + ch] = startSample * alpha + tailSample * (1.0f - alpha);
+                    }
+                }
+                return loop;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                Bass.StreamFree(handle);
+            }
+        }
+
+        /// <summary>
+        /// Decodes a short (~1.5-2.5s) stereo 44.1kHz cue sample from Track B (optionally from its clean ONNX vocal stem)
+        /// tempo-matched to Track A so CDJ CUE-button teaser taps hit in exact rhythm with zero clicks.
+        /// </summary>
+        private static float[] LoadCueSampleBuffer(string trackPath, double cueOffsetSec, double durationSec, bool useVocalStem, float tempoDeltaPercent)
+        {
+            string sourcePath = trackPath;
+            double readStartSec = cueOffsetSec;
+
+            if (useVocalStem)
+            {
+                var stems = StemService.GetOrCreateWindowStems(trackPath, Math.Max(0.0, cueOffsetSec), Math.Max(1.2, durationSec + 0.4));
+                if (stems.IsAvailable)
+                {
+                    sourcePath = stems.VocalsWavPath;
+                    readStartSec = 0.0;
+                }
+            }
+
+            int dec = Bass.CreateStream(sourcePath, 0, 0, BassFlags.Decode | BassFlags.Float);
+            if (dec == 0) return null;
+
+            int handle = dec;
+            if (Math.Abs(tempoDeltaPercent) > 0.1f)
+            {
+                int tempoH = BassFx.TempoCreate(dec, BassFlags.Decode | BassFlags.FxFreeSource);
+                if (tempoH != 0)
+                {
+                    handle = tempoH;
+                    Bass.ChannelSetAttribute(handle, ChannelAttribute.Tempo, tempoDeltaPercent);
+                }
+            }
+
+            try
+            {
+                if (readStartSec > 0.0)
+                    Bass.ChannelSetPosition(handle, Bass.ChannelSeconds2Bytes(handle, readStartSec));
+
+                // Apply subtle HighPass @200Hz on cue stabs so they cut cleanly over Track A without low-end mud
+                int hp = Bass.ChannelSetFX(handle, EffectType.BQF, 1);
+                if (hp != 0)
+                {
+                    Bass.FXSetParameters(hp, new BQFParameters
+                    {
+                        lFilter = BQFType.HighPass,
+                        fCenter = 200f,
+                        fGain = 0f,
+                        fBandwidth = 1f
+                    });
+                }
+
+                Bass.ChannelGetInfo(handle, out var info);
+                int outFrames = Math.Max(1, (int)Math.Ceiling(durationSec * SampleRate));
+                return ReadResampledStereoChunk(handle, info, outFrames);
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                Bass.StreamFree(handle);
             }
         }
 
@@ -321,6 +582,7 @@ namespace AIDJ.Core.Services
                         LowGainDbB = p0.LowGainDbB + (p1.LowGainDbB - p0.LowGainDbB) * f,
                         MidGainDbB = p0.MidGainDbB + (p1.MidGainDbB - p0.MidGainDbB) * f,
                         VocalVolA = p0.VocalVolA + (p1.VocalVolA - p0.VocalVolA) * f,
+                        VocalVolB = p0.VocalVolB + (p1.VocalVolB - p0.VocalVolB) * f,
                         TempoPercentB = p0.TempoPercentB + (p1.TempoPercentB - p0.TempoPercentB) * f
                     };
                 }
