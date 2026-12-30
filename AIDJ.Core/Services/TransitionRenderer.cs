@@ -106,15 +106,16 @@ namespace AIDJ.Core.Services
                 {
                     float avgTempoB = spec.Points.LastOrDefault()?.TempoPercentB ?? 100f;
                     double tempoScaleB = Math.Max(0.5, avgTempoB / 100.0);
-                    double searchStartB = Math.Max(0.0, (spec.VocalUnmuteOffsetBSeconds - 1.5) * tempoScaleB);
-                    double searchEndB = (transDur + 2.0) * tempoScaleB;
-                    double? onsetB = FindFirstVocalOnsetSeconds(stemsB.VocalsWavPath, searchStartB, searchEndB, thresholdRms: 0.035f);
+                    // Only scan right around the planned phrase handoff ([-0.6s .. +1.5s]) with a bleed-safe vocal threshold
+                    double searchStartB = Math.Max(0.0, (spec.VocalUnmuteOffsetBSeconds - 0.60) * tempoScaleB);
+                    double searchEndB = (transDur + 1.50) * tempoScaleB;
+                    double? onsetB = FindFirstVocalOnsetSeconds(stemsB.VocalsWavPath, searchStartB, searchEndB, thresholdRms: 0.085f);
                     if (onsetB.HasValue)
                     {
                         double onsetRelT = onsetB.Value / tempoScaleB;
-                        if (onsetRelT >= transDur * 0.60 && onsetRelT <= transDur + 1.0)
+                        if (onsetRelT >= transDur - 1.2 && onsetRelT <= transDur + 1.0)
                         {
-                            autoVocalMuteRelT = Math.Max(transDur * 0.60, onsetRelT - 0.45);
+                            autoVocalMuteRelT = Math.Max(transDur - 1.2, onsetRelT - 0.45);
                             autoVocalUnmuteBRelT = Math.Max(autoVocalMuteRelT.Value + 0.30, onsetRelT - 0.20);
                         }
                     }
@@ -879,8 +880,8 @@ namespace AIDJ.Core.Services
                     if (rms >= thresholdRms)
                     {
                         consecutive++;
-                        if (consecutive >= 2)
-                            return searchStartSec + (i - 1) * hopSec;
+                        if (consecutive >= 3)
+                            return searchStartSec + (i - 2) * hopSec;
                     }
                     else
                     {

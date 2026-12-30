@@ -196,32 +196,36 @@ namespace AIDJ
 
         private static void RunMashupDemo(List<TrackData> library, string renderOutputDir)
         {
-            Console.WriteLine("\n================ KEY-MATCHED ACAPELLA-OVER-BEAT MASHUP DEMO ================");
+            Console.WriteLine("\n================ AUTO-DISCOVERED KEY-MATCHED MASHUP DEMO ================");
             Directory.CreateDirectory(renderOutputDir);
 
-            void RenderPair(TrackData trackA, TrackData trackB, string fileName)
+            var topPairs = TrackSelector.FindTopMashupPairs(library, maxResults: 3);
+            if (topPairs.Count == 0)
             {
-                if (trackA == null || trackB == null) return;
+                Console.WriteLine("No compatible mashup pairs found in MusicLibrary (need <= 6 BPM diff + vocal hook).");
+                return;
+            }
+
+            int idx = 1;
+            foreach (var pair in topPairs)
+            {
+                var trackA = pair.VocalTrackA;
+                var trackB = pair.InstrumentalTrackB;
                 var spec = HeuristicTransitionPlanner.PlanMashupBlend(trackA, trackB);
-                Console.WriteLine($"\n--- Mashup: {trackA.Title} (Vocal) x {trackB.Title} (Instrumental) ---");
+                Console.WriteLine($"\n--- Auto-Mashup #{idx} (Score={pair.Score:F2} | {pair.Reason}) ---");
                 Console.WriteLine($"  Track A (Vocal):        {trackA.Title} (BPM={trackA.Bpm:F1}, Key={trackA.Key}) @ StartA={spec.StartOffsetA:F2}s | PitchA={spec.VocalPitchShiftSemitonesA:+0;-0;0}st");
                 Console.WriteLine($"  Track B (Instrumental): {trackB.Title} (BPM={trackB.Bpm:F1}, Key={trackB.Key}) @ StartB={spec.StartOffsetB:F2}s | PitchB={spec.PitchShiftSemitonesB:+0;-0;0}st");
                 Console.WriteLine($"  Plan: Dur={spec.DurationSeconds:F2}s | {spec.EntryReasonB}");
                 if (spec.VocalDuckStartSeconds >= 0 && spec.VocalDuckEndSeconds > spec.VocalDuckStartSeconds)
                     Console.WriteLine($"  Breakdown Duck: Vocal A pulls out [{spec.VocalDuckStartSeconds:F1}s..{spec.VocalDuckEndSeconds:F1}s] -> returns on Drop!");
 
-                string wavPath = Path.Combine(renderOutputDir, fileName);
+                string safeA = SanitizeFileName(trackA.Title);
+                string safeB = SanitizeFileName(trackB.Title);
+                string wavPath = Path.Combine(renderOutputDir, $"auto_mashup_{idx:D2}_{safeA}_x_{safeB}.wav");
                 bool ok = TransitionRenderer.RenderToWav(trackA, trackB, spec, wavPath, leadInSec: 4.0, leadOutSec: 6.0);
                 Console.WriteLine(ok ? $"  🎵 Rendered WAV: {wavPath}" : $"  ❌ Failed: {wavPath}");
+                idx++;
             }
-
-            var godsPlan = library.FirstOrDefault(t => t.Title.Contains("God", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(t.Path).Contains("God", StringComparison.OrdinalIgnoreCase));
-            var loveMe = library.FirstOrDefault(t => Path.GetFileName(t.Path).Contains("JMSN", StringComparison.OrdinalIgnoreCase));
-            RenderPair(godsPlan, loveMe, "mashup_01_Gods_Plan_x_JMSN_Love_Me.wav");
-
-            var itsThatTime = library.FirstOrDefault(t => t.Title.Contains("That Time", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(t.Path).Contains("That_Time", StringComparison.OrdinalIgnoreCase));
-            var memories = library.FirstOrDefault(t => t.Title.Contains("Memor", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(t.Path).Contains("Memor", StringComparison.OrdinalIgnoreCase));
-            RenderPair(itsThatTime, memories, "mashup_02_Its_That_Time_x_Memories.wav");
         }
 
         private static void RunWordplayDemo(List<TrackData> library, string renderOutputDir)

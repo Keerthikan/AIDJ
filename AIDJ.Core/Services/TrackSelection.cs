@@ -51,5 +51,88 @@ namespace AIDJ.Core.Services
                 .OrderByDescending(t => ScoreNext(current, t, ctx))
                 .First();
         }
+
+        public class MashupPairCandidate
+        {
+            public TrackData VocalTrackA { get; set; }
+            public TrackData InstrumentalTrackB { get; set; }
+            public float Score { get; set; }
+            public string Reason { get; set; }
+        }
+
+        /// <summary>
+        /// Automatically scans the entire library and ranks the best (Vocal A x Instrumental B) mashup pairs
+        /// based on BPM proximity (<= 6 BPM), harmonic/pitch compatibility, Track A vocal hook presence,
+        /// and Track B Breakdown->Drop structure — zero hardcoded track names!
+        /// </summary>
+        public static List<MashupPairCandidate> FindTopMashupPairs(IReadOnlyList<TrackData> library, int maxResults = 3)
+        {
+            var results = new List<MashupPairCandidate>();
+            if (library == null || library.Count < 2) return results;
+
+            for (int i = 0; i < library.Count; i++)
+            {
+                var a = library[i];
+                if (a == null || a.Bpm <= 0) continue;
+
+                bool hasVocalA = (a.Sections != null && a.Sections.Any(s => s.Type == TrackSectionType.Chorus || s.HasVocals))
+                                 || (a.Lyrics != null && a.Lyrics.Count >= 10);
+                if (!hasVocalA) continue;
+
+                for (int j = 0; j < library.Count; j++)
+                {
+                    if (i == j) continue;
+                    var b = library[j];
+                    if (b == null || b.Bpm <= 0) continue;
+
+                    float bpmDiff = TrackAnalysisService.CalculateEffectiveBpmDiff(a.Bpm, b.Bpm);
+                    if (bpmDiff > 6.0f) continue; // Keep tempo-lock natural (no heavy stretching)
+
+                    float bpmScore = Math.Max(0f, 1.0f - bpmDiff / 6.0f);
+                    float compat = TrackAnalysisService.CalculateCompatibility(a, b);
+                    float energyScore = 1.0f - Math.Clamp(Math.Abs(a.Energy - b.Energy), 0f, 1f);
+
+                    // Check if Track B has a clean Breakdown -> Drop/Chorus payoff arc
+                    var breakdownB = b.Sections?.FirstOrDefault(s =>
+                        s.Type == TrackSectionType.Breakdown &&
+                        s.Start >= 15.0 &&
+                        (s.End - s.Start) >= 6.0);
+                    bool hasBreakdownDrop = breakdownB != null && b.Sections.Any(s =>
+                        (s.Type == TrackSectionType.Drop || s.Type == TrackSectionType.Chorus) &&
+                        s.Start >= breakdownB.End - 1.5 &&
+                        s.Start <= breakdownB.End + 4.0);
+
+                    float structureBonus = hasBreakdownDrop ? 0.45f : 0.10f;
+                    float totalScore = bpmScore * 0.40f + compat * 0.30f + energyScore * 0.15f + structureBonus;
+
+                    string reason = hasBreakdownDrop
+                        ? $"BPM diff {bpmDiff:F1}, Key {a.Key}->{b.Key}, Breakdown->Drop arc"
+                        : $"BPM diff {bpmDiff:F1}, Key {a.Key}->{b.Key}, Groove mashup";
+
+                    results.Add(new MashupPairCandidate
+                    {
+                        VocalTrackA = a,
+                        InstrumentalTrackB = b,
+                        Score = totalScore,
+                        Reason = reason
+                    });
+                }
+            }
+
+            // Pick top distinct pairs (avoid reusing the exact same track twice in top demos)
+            var picked = new List<MashupPairCandidate>();
+            var usedTracks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var cand in results.OrderByDescending(r => r.Score))
+            {
+                if (usedTracks.Contains(cand.VocalTrackA.Path) || usedTracks.Contains(cand.InstrumentalTrackB.Path))
+                    continue;
+                picked.Add(cand);
+                usedTracks.Add(cand.VocalTrackA.Path);
+                usedTracks.Add(cand.InstrumentalTrackB.Path);
+                if (picked.Count >= maxResults) break;
+            }
+
+            return picked;
+        }
     }
 }
