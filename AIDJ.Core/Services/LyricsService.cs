@@ -288,15 +288,97 @@ namespace AIDJ.Core.Services
         }
 
         /// <summary>
-        /// Runs a fast Whisper probe (~35-45s around the first LRC lines) to measure the exact
-        /// time offset (positive or negative) between LRCLIB timestamps and the actual audio file.
+        /// Public preprocess entry point to verify and re-sync existing LRCLIB lyrics against clean ONNX vocal stems
+        /// without re-fetching from the network. Returns true if lyrics were verified or shifted.
+        /// </summary>
+        public bool VerifyAndResyncExistingLyrics(
+            string filePath,
+            List<LyricLine> existingLines,
+            double durationSeconds,
+            out double appliedOffset,
+            out string status)
+        {
+            appliedOffset = 0.0;
+            status = "unchanged";
+
+            if (existingLines == null || existingLines.Count < 3 || durationSeconds <= 0)
+            {
+                status = "insufficient_lyrics";
+                return false;
+            }
+
+            // 1. Primary: ONNX Vocal-Envelope Cross-Correlation (fast, language-agnostic, works on singing/reverb!)
+            double envStart = Math.Max(0.0, existingLines[0].Start - 8.0);
+            double envEnd = Math.Min(durationSeconds, existingLines[0].Start + 26.0);
+            if (envEnd - envStart < 15.0) envEnd = Math.Min(durationSeconds, envStart + 26.0);
+
+            var envStems = StemService.GetOrCreateWindowStems(filePath, envStart, envEnd - envStart);
+            if (envStems.IsAvailable &&
+                StemService.TryEstimateOffsetFromVocalEnvelope(envStems.VocalsWavPath, envStart, existingLines, out double envOffset, out double envConf))
+            {
+                appliedOffset = envOffset;
+                if (Math.Abs(envOffset) >= 0.25 && Math.Abs(envOffset) <= 15.0)
+                {
+                    foreach (var line in existingLines)
+                    {
+                        line.Start = Math.Max(0.0, line.Start + envOffset);
+                        line.End = Math.Min(durationSeconds, Math.Max(line.Start + 0.5, line.End + envOffset));
+                        line.Source = $"LRCLIB+VocEnvSync({envOffset:+0.0;-0.0}s)";
+                    }
+                    status = $"vocal-env shifted {envOffset:+0.00;-0.00}s (conf={envConf:F2})";
+                }
+                else
+                {
+                    foreach (var line in existingLines)
+                    {
+                        line.Source = "LRCLIB+VocEnvVerified";
+                    }
+                    status = $"vocal-env verified ({envOffset:+0.00;-0.00}s, conf={envConf:F2})";
+                }
+                return true;
+            }
+
+            // 2. Fallback: Whisper word-matching on clean ONNX vocal stem
+            if (TryCalibrateLrclibOffsetWithWhisper(filePath, existingLines, durationSeconds, out double offset, out int matches, useVocalStem: true))
+            {
+                appliedOffset = offset;
+                if (Math.Abs(offset) >= 0.25 && Math.Abs(offset) <= 20.0)
+                {
+                    foreach (var line in existingLines)
+                    {
+                        line.Start = Math.Max(0.0, line.Start + offset);
+                        line.End = Math.Min(durationSeconds, Math.Max(line.Start + 0.5, line.End + offset));
+                        line.Source = $"LRCLIB+StemSync({offset:+0.0;-0.0}s)";
+                    }
+                    status = $"shifted {offset:+0.00;-0.00}s ({matches} stem-vocal matches)";
+                }
+                else
+                {
+                    foreach (var line in existingLines)
+                    {
+                        line.Source = "LRCLIB+StemVerified";
+                    }
+                    status = $"verified exact ({offset:+0.00;-0.00}s, {matches} stem-vocal matches)";
+                }
+                return true;
+            }
+
+            status = "no_match";
+            return false;
+        }
+
+        /// <summary>
+        /// Runs a fast Whisper probe (~30-35s) — optionally on a clean ONNX vocal stem (Kim_Vocal_2) —
+        /// to measure the exact time offset between LRCLIB timestamps and the actual audio file.
+        /// Falls back to a mid-track dense vocal window if the intro has sparse ad-libs.
         /// </summary>
         private static bool TryCalibrateLrclibOffsetWithWhisper(
             string audioPath,
             List<LyricLine> lrcLines,
             double durationSeconds,
             out double calibratedOffset,
-            out int matchCount)
+            out int matchCount,
+            bool useVocalStem = true)
         {
             calibratedOffset = 0.0;
             matchCount = 0;
@@ -304,15 +386,72 @@ namespace AIDJ.Core.Services
             if (lrcLines == null || lrcLines.Count < 3 || durationSeconds <= 0)
                 return false;
 
+            // Probe 1: around first LRC lines
             double firstLrc = lrcLines[0].Start;
-            double probeStart = Math.Max(0.0, firstLrc - 12.0);
-            double probeEnd = Math.Min(durationSeconds, firstLrc + 32.0);
-            if (probeEnd - probeStart < 10.0)
+            double p1Start = Math.Max(0.0, firstLrc - 8.0);
+            double p1End = Math.Min(durationSeconds, firstLrc + 26.0);
+
+            if (TryProbeWindow(audioPath, lrcLines, p1Start, p1End, useVocalStem, out calibratedOffset, out matchCount))
+                return true;
+
+            // Probe 2: mid-track dense chorus/verse window (around 35% of track, where vocals are clearest)
+            double midAnchor = durationSeconds * 0.35;
+            var midLine = lrcLines.FirstOrDefault(l => l.Start >= midAnchor - 10.0) ?? lrcLines[lrcLines.Count / 3];
+            double p2Start = Math.Max(0.0, midLine.Start - 6.0);
+            double p2End = Math.Min(durationSeconds, p2Start + 28.0);
+
+            if (Math.Abs(p2Start - p1Start) > 12.0 &&
+                TryProbeWindow(audioPath, lrcLines, p2Start, p2End, useVocalStem, out calibratedOffset, out matchCount))
+                return true;
+
+            return false;
+        }
+
+        private static bool TryProbeWindow(
+            string audioPath,
+            List<LyricLine> lrcLines,
+            double probeStart,
+            double probeEnd,
+            bool useVocalStem,
+            out double calibratedOffset,
+            out int matchCount)
+        {
+            calibratedOffset = 0.0;
+            matchCount = 0;
+
+            double probeDur = probeEnd - probeStart;
+            if (probeDur < 10.0)
                 return false;
 
-            // Feed the first few LRC lines as a Whisper prompt to boost word accuracy
-            string promptText = string.Join(" ", lrcLines.Take(10).Select(l => l.Text));
-            var probeSegments = TranscribeOrAlignWithWhisper(audioPath, probeStart, probeEnd, null, promptText);
+            // Build prompt from nearby LRC lines in this window
+            var nearbyLrc = lrcLines.Where(l => l.Start >= probeStart - 10.0 && l.Start <= probeEnd + 10.0).Take(12).ToList();
+            string promptText = string.Join(" ", (nearbyLrc.Count > 0 ? nearbyLrc : lrcLines.Take(10)).Select(l => l.Text));
+
+            List<LyricLine> probeSegments = null;
+
+            // Run Whisper on clean ONNX vocal stem when available (10x clearer without drums/bass!)
+            if (useVocalStem)
+            {
+                var stems = StemService.GetOrCreateWindowStems(audioPath, probeStart, probeDur);
+                if (stems.IsAvailable)
+                {
+                    probeSegments = TranscribeOrAlignWithWhisper(stems.VocalsWavPath, 0.0, probeDur, null, promptText);
+                    if (probeSegments != null)
+                    {
+                        foreach (var seg in probeSegments)
+                        {
+                            seg.Start += probeStart;
+                            seg.End += probeStart;
+                        }
+                    }
+                }
+            }
+
+            if (probeSegments == null || probeSegments.Count == 0)
+            {
+                probeSegments = TranscribeOrAlignWithWhisper(audioPath, probeStart, probeEnd, null, promptText);
+            }
+
             if (probeSegments == null || probeSegments.Count == 0)
                 return false;
 
@@ -321,9 +460,9 @@ namespace AIDJ.Core.Services
             foreach (var seg in probeSegments)
             {
                 string normSeg = NormalizeForMatch(seg.Text);
-                if (normSeg.Length < 6) continue;
+                if (normSeg.Length < 5) continue;
 
-                double bestSim = 0.30;
+                double bestSim = 0.28;
                 double bestDelta = 0.0;
                 bool found = false;
 
@@ -353,8 +492,8 @@ namespace AIDJ.Core.Services
             deltas.Sort();
             double median = deltas[deltas.Count / 2];
 
-            // Keep inliers within ±2.5s of the median and average them for sub-second precision
-            var inliers = deltas.Where(d => Math.Abs(d - median) <= 2.5).ToList();
+            // Keep inliers within ±2.0s of the median and average them for sub-second precision
+            var inliers = deltas.Where(d => Math.Abs(d - median) <= 2.0).ToList();
             if (inliers.Count < 2)
                 return false;
 

@@ -221,6 +221,73 @@ namespace AIDJ.Core.Services
             File.WriteAllText(mapPath, JsonSerializer.Serialize(container, options));
         }
 
+        /// <summary>
+        /// Preprocess step: re-verifies and syncs all tracks whose LRCLIB lyrics are still unverified
+        /// by running Whisper directly on clean ONNX vocal stems (Kim_Vocal_2), then rebuilds Sections/Entries/Exits.
+        /// </summary>
+        public void SyncUnverifiedLyricsInLibrary(string libraryPath)
+        {
+            if (string.IsNullOrEmpty(libraryPath) || !Directory.Exists(libraryPath))
+                return;
+
+            var mp3Files = Directory.GetFiles(libraryPath, "*.mp3").OrderBy(f => f).ToList();
+            int checkedCount = 0;
+            int verifiedCount = 0;
+
+            foreach (var mp3 in mp3Files)
+            {
+                string mapPath = mp3 + ".json";
+                if (!File.Exists(mapPath)) continue;
+
+                AnalysisContainer container;
+                try
+                {
+                    container = JsonSerializer.Deserialize<AnalysisContainer>(File.ReadAllText(mapPath));
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (container?.Lyrics == null || container.Lyrics.Count == 0) continue;
+
+                bool alreadyVerified = container.Lyrics.Any(l =>
+                    !string.IsNullOrEmpty(l.Source) &&
+                    (l.Source.Contains("Verified", StringComparison.OrdinalIgnoreCase) ||
+                     l.Source.Contains("Sync", StringComparison.OrdinalIgnoreCase) ||
+                     l.Source.Equals("Whisper", StringComparison.OrdinalIgnoreCase)));
+
+                if (alreadyVerified)
+                {
+                    Console.WriteLine($"  [OK]   {Path.GetFileName(mp3)} ({container.Lyrics[0].Source})");
+                    continue;
+                }
+
+                checkedCount++;
+                double duration = (container.Map != null && container.Map.Count > 0) ? container.Map.Last()[3] : 200.0;
+                Console.Write($"  [SYNC] {Path.GetFileName(mp3)}... ");
+
+                if (_lyricsService.VerifyAndResyncExistingLyrics(mp3, container.Lyrics, duration, out double offset, out string status))
+                {
+                    verifiedCount++;
+                    var (sections, entries, exits) = TrackStructureAnalyzer.AnalyzeStructure(container.Map, container.Bpm, duration, container.Lyrics);
+                    container.Sections = sections;
+                    container.EntryCandidates = entries;
+                    container.ExitCandidates = exits;
+
+                    var options = new JsonSerializerOptions { WriteIndented = false };
+                    File.WriteAllText(mapPath, JsonSerializer.Serialize(container, options));
+                    Console.WriteLine($"✅ {status}");
+                }
+                else
+                {
+                    Console.WriteLine($"⚠️ {status}");
+                }
+            }
+
+            Console.WriteLine($"\nLyrics stem-sync complete: {verifiedCount}/{checkedCount} unverified tracks verified/synced.");
+        }
+
         private static string MapChromaToCamelot(double[] chroma)
         {
             // Krumhansl-Schmuckler major/minor toneartsprofiler (langt mere præcis end kun grundtone + terts)

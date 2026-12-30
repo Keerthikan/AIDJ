@@ -134,6 +134,228 @@ namespace AIDJ.Core.Services
             return hex;
         }
 
+        /// <summary>
+        /// Reads the isolated vocals.wav stem and finds the nearest genuine vocal pause (low RMS valley)
+        /// around targetSec (within [targetSec - searchBackSec .. targetSec + searchForwardSec])
+        /// so vocal stem muting never chops a singer mid-word, even if LRCLIB timestamps drift slightly.
+        /// </summary>
+        public static double FindNearestVocalPauseSeconds(
+            string vocalsWavPath,
+            double targetSec,
+            double searchBackSec = 0.8,
+            double searchForwardSec = 1.4)
+        {
+            if (string.IsNullOrEmpty(vocalsWavPath) || !File.Exists(vocalsWavPath))
+                return targetSec;
+
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(vocalsWavPath);
+                if (bytes.Length <= 44) return targetSec;
+
+                int sampleRate = BitConverter.ToInt32(bytes, 24);
+                int channels = BitConverter.ToInt16(bytes, 22);
+                int bits = BitConverter.ToInt16(bytes, 34);
+                if (sampleRate <= 0 || channels <= 0 || bits != 16) return targetSec;
+
+                int dataOffset = 44;
+                int bytesPerFrame = channels * 2;
+                int totalFrames = (bytes.Length - dataOffset) / bytesPerFrame;
+                if (totalFrames <= 0) return targetSec;
+
+                // Compute 25ms RMS envelope of the isolated vocal stem
+                int winFrames = Math.Max(1, (int)(sampleRate * 0.025));
+                int numBins = totalFrames / winFrames;
+                if (numBins < 4) return targetSec;
+
+                double[] rms = new double[numBins];
+                double maxRms = 0.0;
+                for (int b = 0; b < numBins; b++)
+                {
+                    double sumSq = 0.0;
+                    int fStart = b * winFrames;
+                    for (int f = 0; f < winFrames; f++)
+                    {
+                        int off = dataOffset + (fStart + f) * bytesPerFrame;
+                        short sL = BitConverter.ToInt16(bytes, off);
+                        double v = sL / 32768.0;
+                        if (channels >= 2)
+                        {
+                            short sR = BitConverter.ToInt16(bytes, off + 2);
+                            v = 0.5 * (v + sR / 32768.0);
+                        }
+                        sumSq += v * v;
+                    }
+                    rms[b] = Math.Sqrt(sumSq / winFrames);
+                    if (rms[b] > maxRms) maxRms = rms[b];
+                }
+
+                if (maxRms < 1e-4) return targetSec;
+
+                double quietThreshold = maxRms * 0.14;
+                double binSec = (double)winFrames / sampleRate;
+
+                int targetBin = Math.Clamp((int)Math.Round(targetSec / binSec), 0, numBins - 1);
+                // If targetBin is already inside a quiet vocal pause, keep it!
+                if (rms[targetBin] <= quietThreshold)
+                    return targetSec;
+
+                int minBin = Math.Max(0, (int)Math.Floor((targetSec - searchBackSec) / binSec));
+                int maxBin = Math.Min(numBins - 1, (int)Math.Ceiling((targetSec + searchForwardSec) / binSec));
+
+                // Prefer the earliest genuine pause AFTER targetSec (finish the current word!),
+                // otherwise pick the quietest valley in the search window.
+                for (int b = targetBin; b <= maxBin; b++)
+                {
+                    if (rms[b] <= quietThreshold)
+                        return b * binSec;
+                }
+
+                int bestBin = targetBin;
+                double bestScore = double.MaxValue;
+                for (int b = minBin; b <= maxBin; b++)
+                {
+                    double distPenalty = Math.Abs(b - targetBin) * binSec * 0.04 * maxRms;
+                    double score = rms[b] + distPenalty;
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        bestBin = b;
+                    }
+                }
+
+                return bestBin * binSec;
+            }
+            catch
+            {
+                return targetSec;
+            }
+        }
+
+        /// <summary>
+        /// Cross-correlates the actual ONNX isolated vocal RMS envelope against LRCLIB lyric intervals
+        /// across [-maxShiftSec .. +maxShiftSec] in 50ms steps to measure the exact audio offset in milliseconds.
+        /// Works on singing, reverb, and any language (including Kikuyu) where Whisper word-matching fails.
+        /// </summary>
+        public static bool TryEstimateOffsetFromVocalEnvelope(
+            string vocalsWavPath,
+            double windowStartSec,
+            System.Collections.Generic.List<LyricLine> lrcLines,
+            out double bestOffsetSec,
+            out double confidence,
+            double maxShiftSec = 3.5)
+        {
+            bestOffsetSec = 0.0;
+            confidence = 0.0;
+            if (string.IsNullOrEmpty(vocalsWavPath) || !File.Exists(vocalsWavPath) || lrcLines == null || lrcLines.Count < 3)
+                return false;
+
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(vocalsWavPath);
+                if (bytes.Length <= 44) return false;
+
+                int sampleRate = BitConverter.ToInt32(bytes, 24);
+                int channels = BitConverter.ToInt16(bytes, 22);
+                int bits = BitConverter.ToInt16(bytes, 34);
+                if (sampleRate <= 0 || channels <= 0 || bits != 16) return false;
+
+                int dataOffset = 44;
+                int bytesPerFrame = channels * 2;
+                int totalFrames = (bytes.Length - dataOffset) / bytesPerFrame;
+                int winFrames = Math.Max(1, (int)(sampleRate * 0.05)); // 50ms bins
+                int nBins = totalFrames / winFrames;
+                if (nBins < 40) return false;
+
+                double[] rms = new double[nBins];
+                double maxRms = 0.0;
+                for (int b = 0; b < nBins; b++)
+                {
+                    double sumSq = 0.0;
+                    int fStart = b * winFrames;
+                    for (int f = 0; f < winFrames; f++)
+                    {
+                        int off = dataOffset + (fStart + f) * bytesPerFrame;
+                        double v = BitConverter.ToInt16(bytes, off) / 32768.0;
+                        if (channels >= 2)
+                            v = 0.5 * (v + BitConverter.ToInt16(bytes, off + 2) / 32768.0);
+                        sumSq += v * v;
+                    }
+                    rms[b] = Math.Sqrt(sumSq / winFrames);
+                    if (rms[b] > maxRms) maxRms = rms[b];
+                }
+
+                if (maxRms < 1e-4) return false;
+
+                // Convert RMS into centered binary vocal activity (-1 = quiet, +1 = singing)
+                double thresh = maxRms * 0.14;
+                double[] vocAct = new double[nBins];
+                int activeCount = 0;
+                for (int b = 0; b < nBins; b++)
+                {
+                    bool active = rms[b] >= thresh;
+                    vocAct[b] = active ? 1.0 : -1.0;
+                    if (active) activeCount++;
+                }
+                // Need both vocal and non-vocal bins in the window to correlate meaningfully
+                if (activeCount < nBins * 0.08 || activeCount > nBins * 0.94)
+                    return false;
+
+                double binSec = (double)winFrames / sampleRate;
+                double bestScore = double.NegativeInfinity;
+                double zeroScore = 0.0;
+                double bestShift = 0.0;
+
+                for (double shift = -maxShiftSec; shift <= maxShiftSec; shift += 0.05)
+                {
+                    double score = 0.0;
+                    for (int b = 0; b < nBins; b++)
+                    {
+                        double tAudio = windowStartSec + b * binSec;
+                        // Under this shift, LRC line [Start, End] occurs at [Start + shift, End + shift]
+                        double tLrc = tAudio - shift;
+                        bool lrcActive = false;
+                        for (int i = 0; i < lrcLines.Count; i++)
+                        {
+                            if (tLrc >= lrcLines[i].Start && tLrc <= lrcLines[i].End)
+                            {
+                                lrcActive = true;
+                                break;
+                            }
+                        }
+                        score += vocAct[b] * (lrcActive ? 1.0 : -1.0);
+                    }
+
+                    // Strong prior favoring small shifts so periodic 4-bar/8-bar vocal phrases never cause false jumps
+                    double penalized = (score / nBins) - Math.Abs(shift) * 0.03;
+                    if (Math.Abs(shift) < 0.025) zeroScore = score / nBins;
+                    if (penalized > bestScore)
+                    {
+                        bestScore = penalized;
+                        bestShift = shift;
+                    }
+                }
+
+                confidence = bestScore;
+                if (bestScore < 0.15) return false;
+
+                // Only apply a non-zero shift if it meaningfully beats 0.0s (+0.08 margin); otherwise keep 0.0s verified!
+                if (Math.Abs(bestShift) < 0.25 || (bestScore - zeroScore) < 0.08)
+                {
+                    bestOffsetSec = 0.0;
+                }
+                else
+                {
+                    bestOffsetSec = Math.Round(bestShift, 2);
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static bool ExportAudioWindowToWav(string trackPath, double startSec, double durationSec, string outWavPath)
         {
             const int targetRate = 44100;

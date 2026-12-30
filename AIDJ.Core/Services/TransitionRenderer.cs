@@ -40,6 +40,15 @@ namespace AIDJ.Core.Services
                 ? StemService.GetOrCreateWindowStems(trackA.Path, startA, actualLeadIn + transDur + 0.25)
                 : default;
 
+            // Snap vocal mute point to an actual quiet pause in the isolated vocals.wav stem (audio-verified VAD!)
+            double audioSnappedMuteRelT = spec.VocalMuteOffsetSeconds;
+            if (stemsA.IsAvailable && spec.UseVocalStemMuteA)
+            {
+                double rawTargetInWav = actualLeadIn + spec.VocalMuteOffsetSeconds;
+                double snappedInWav = StemService.FindNearestVocalPauseSeconds(stemsA.VocalsWavPath, rawTargetInWav);
+                audioSnappedMuteRelT = Math.Clamp(snappedInWav - actualLeadIn, 0.0, Math.Max(0.0, transDur - 0.35));
+            }
+
             int srcA = stemsA.IsAvailable
                 ? Bass.CreateStream(stemsA.InstrumentalWavPath, 0, 0, BassFlags.Decode | BassFlags.Float)
                 : Bass.CreateStream(trackA.Path, 0, 0, BassFlags.Decode | BassFlags.Float);
@@ -135,7 +144,20 @@ namespace AIDJ.Core.Services
 
                         Bass.ChannelSetAttribute(srcB, ChannelAttribute.Tempo, pt.TempoPercentB - 100f);
                         volA = pt.VolumeA;
-                        vocalVolA = pt.VocalVolA;
+                        if (stemsA.IsAvailable && spec.UseVocalStemMuteA)
+                        {
+                            const double muteFade = 0.40;
+                            if (relT >= audioSnappedMuteRelT + muteFade)
+                                vocalVolA = 0.0f;
+                            else if (relT > audioSnappedMuteRelT)
+                                vocalVolA = (float)Math.Cos(((relT - audioSnappedMuteRelT) / muteFade) * Math.PI * 0.5);
+                            else
+                                vocalVolA = 1.0f;
+                        }
+                        else
+                        {
+                            vocalVolA = pt.VocalVolA;
+                        }
                         volB = pt.VolumeB;
                     }
                     else if (inLeadOut)

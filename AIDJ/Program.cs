@@ -18,18 +18,21 @@ namespace AIDJ
         {
             bool simulate = args != null && args.Any(a => a.Equals("--simulate", StringComparison.OrdinalIgnoreCase));
             bool renderTransitions = args != null && args.Any(a => a.Equals("--render-transitions", StringComparison.OrdinalIgnoreCase));
-            bool headless = simulate || renderTransitions;
+            bool syncLyrics = args != null && args.Any(a => a.Equals("--sync-lyrics", StringComparison.OrdinalIgnoreCase));
+            bool headless = simulate || renderTransitions || syncLyrics;
             var pathArgs = args?.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToArray() ?? Array.Empty<string>();
 
             if (!headless && !Console.IsOutputRedirected)
             {
                 Console.Clear();
             }
-            Console.WriteLine(renderTransitions
-                ? "--- AI DJ OFFLINE TRANSITION RENDERER (WAV Export) ---"
-                : simulate
-                    ? "--- AI DJ SIMULATION (Dry-Run Transition Audit) ---"
-                    : "--- AI DJ CONSOLE (Spectral Sync Mode) ---");
+            Console.WriteLine(syncLyrics
+                ? "--- AI DJ LYRICS STEM-SYNC PREPROCESS (ONNX + Whisper) ---"
+                : renderTransitions
+                    ? "--- AI DJ OFFLINE TRANSITION RENDERER (WAV Export) ---"
+                    : simulate
+                        ? "--- AI DJ SIMULATION (Dry-Run Transition Audit) ---"
+                        : "--- AI DJ CONSOLE (Spectral Sync Mode) ---");
 
             // Cross-platform native BASS / BASS_FX library resolver (Linux, macOS, Windows)
             NativeBassResolver.Register();
@@ -47,6 +50,13 @@ namespace AIDJ
             {
                 var analysisService = new TrackAnalysisService();
                 string libraryPath = ResolveLibraryPath(pathArgs);
+
+                if (syncLyrics)
+                {
+                    Console.WriteLine($"Syncing unverified lyrics in: {libraryPath}");
+                    analysisService.SyncUnverifiedLyricsInLibrary(libraryPath);
+                    return;
+                }
 
                 var libraryService = new MusicLibraryService(analysisService);
 
