@@ -49,6 +49,11 @@ namespace AIDJ.Core.Services
                 audioSnappedMuteRelT = Math.Clamp(snappedInWav - actualLeadIn, 0.0, Math.Max(0.0, transDur - 0.35));
             }
 
+            // Measure active-body loudness (RMS/dBFS) of Track A & Track B to compute bounded Auto-Gain trim (±6 dB max)
+            // so Track A and Track B sit at matching perceived club loudness with zero energy cliff!
+            float gainTrimA = ComputeAutoGainTrim(trackA.Path, targetRms: 0.19f);
+            float gainTrimB = ComputeAutoGainTrim(trackB.Path, targetRms: 0.19f);
+
             int srcA = stemsA.IsAvailable
                 ? Bass.CreateStream(stemsA.InstrumentalWavPath, 0, 0, BassFlags.Decode | BassFlags.Float)
                 : Bass.CreateStream(trackA.Path, 0, 0, BassFlags.Decode | BassFlags.Float);
@@ -95,6 +100,10 @@ namespace AIDJ.Core.Services
 
                 int chunkFrames = (int)(SampleRate * ChunkSeconds);
                 int chunkSamples = chunkFrames * Channels;
+
+                // Capture Track B's locked tempo at end of transition so we can glide it smoothly back to 0% AFTER Track A is gone!
+                float endTempoDeltaB = spec.Points.Last().TempoPercentB - 100f;
+                const double postExitTempoGlideSec = 4.0;
 
                 using var pcmStream = new MemoryStream();
                 using var writer = new BinaryWriter(pcmStream);
@@ -167,8 +176,14 @@ namespace AIDJ.Core.Services
                             transitionEnded = true;
                             if (fxLowB != 0) { Bass.ChannelRemoveFX(srcB, fxLowB); fxLowB = 0; }
                             if (fxMidB != 0) { Bass.ChannelRemoveFX(srcB, fxMidB); fxMidB = 0; }
-                            Bass.ChannelSetAttribute(srcB, ChannelAttribute.Tempo, 0f);
                         }
+
+                        // Smoothly glide Track B from lockedTempoB back to 0% native BPM AFTER Track A is 100% muted!
+                        double leadOutT = t - (actualLeadIn + transDur);
+                        double glideP = Math.Clamp(leadOutT / postExitTempoGlideSec, 0.0, 1.0);
+                        float currentTempoDelta = (float)(endTempoDeltaB * (1.0 - glideP));
+                        Bass.ChannelSetAttribute(srcB, ChannelAttribute.Tempo, currentTempoDelta);
+
                         volA = 0.0f;
                         vocalVolA = 0.0f;
                         volB = 1.0f;
@@ -190,10 +205,10 @@ namespace AIDJ.Core.Services
                         float sampleAVoc = (bufAVoc != null && i < bufAVoc.Length) ? bufAVoc[i] : 0f;
                         float sampleB = (bufB != null && i < bufB.Length) ? bufB[i] : 0f;
 
-                        float s = (sampleA * volA) + (sampleAVoc * volA * vocalVolA) + (sampleB * volB);
+                        float mixA = ((sampleA * volA) + (sampleAVoc * volA * vocalVolA)) * gainTrimA;
+                        float mixB = (sampleB * volB) * gainTrimB;
+                        float s = SoftLimitMaster(mixA + mixB);
 
-                        // Soft clip / clamp to [-1, 1]
-                        s = Math.Clamp(s, -1f, 1f);
                         short pcm16 = (short)(s * 32767f);
                         writer.Write(pcm16);
                     }
@@ -208,6 +223,75 @@ namespace AIDJ.Core.Services
                 Bass.StreamFree(srcA);
                 if (srcAVoc != 0) Bass.StreamFree(srcAVoc);
                 Bass.StreamFree(srcB);
+            }
+        }
+
+        /// <summary>
+        /// Soft-knee master bus limiter: transparent below 0.82, smooth tanh compression above 0.82
+        /// so summed Track A + Track B stays glued and punchy with zero harsh digital clipping.
+        /// </summary>
+        private static float SoftLimitMaster(float x)
+        {
+            const float knee = 0.82f;
+            float ax = MathF.Abs(x);
+            if (ax <= knee) return x;
+            float excess = (ax - knee) / (1.0f - knee);
+            float limited = knee + (1.0f - knee) * MathF.Tanh(excess);
+            return x >= 0f ? MathF.Min(0.995f, limited) : -MathF.Min(0.995f, limited);
+        }
+
+        /// <summary>
+        /// Samples active-body RMS loudness of a track (25%..70% region) and returns a bounded linear gain trim
+        /// (±6 dB max) toward targetRms (~-14 dBFS) so loud pop masters and quieter intros match cleanly.
+        /// </summary>
+        private static float ComputeAutoGainTrim(string audioPath, float targetRms = 0.19f)
+        {
+            if (string.IsNullOrEmpty(audioPath) || !File.Exists(audioPath))
+                return 1.0f;
+
+            int s = Bass.CreateStream(audioPath, 0, 0, BassFlags.Decode | BassFlags.Float);
+            if (s == 0) return 1.0f;
+
+            try
+            {
+                long lenBytes = Bass.ChannelGetLength(s);
+                double dur = lenBytes > 0 ? Bass.ChannelBytes2Seconds(s, lenBytes) : 0.0;
+                if (dur <= 10.0) return 1.0f;
+
+                // Sample 3 short 4-second windows across the body (25%, 45%, 65%) -> fast (~5ms) & representative
+                double[] probes = { dur * 0.25, dur * 0.45, dur * 0.65 };
+                double sumSq = 0.0;
+                long totalSamples = 0;
+                float[] buf = new float[44100 * 2]; // 1s stereo float buffer
+
+                foreach (double t in probes)
+                {
+                    Bass.ChannelSetPosition(s, Bass.ChannelSeconds2Bytes(s, t));
+                    for (int sec = 0; sec < 3; sec++)
+                    {
+                        int read = Bass.ChannelGetData(s, buf, (buf.Length * sizeof(float)) | (int)DataFlags.Float);
+                        if (read <= 0) break;
+                        int count = read / sizeof(float);
+                        for (int i = 0; i < count; i++)
+                            sumSq += buf[i] * buf[i];
+                        totalSamples += count;
+                    }
+                }
+
+                if (totalSamples < 1000) return 1.0f;
+                float rms = (float)Math.Sqrt(sumSq / totalSamples);
+                if (rms < 0.01f) return 1.0f;
+
+                // Clamp gain trim to [0.50 .. 2.00] (±6 dB)
+                return Math.Clamp(targetRms / rms, 0.50f, 2.00f);
+            }
+            catch
+            {
+                return 1.0f;
+            }
+            finally
+            {
+                Bass.StreamFree(s);
             }
         }
 

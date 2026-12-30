@@ -86,8 +86,9 @@ namespace AIDJ.Core.Services
 
             // 1. Phrase-quantized base transition duration (in whole bars of B)
             double barLenB = next.Bpm > 30 ? (60.0 / next.Bpm) * 4.0 : 2.0;
-            int mixBars = harmonicMerge ? 6 : 4;
-            double duration = Math.Clamp(mixBars * barLenB, 4.5, 12.0);
+            // True 8-bar (~15-16s) runway for tight harmonic blends (e.g. house/Afro-house); 4 bars for standard mixes
+            int mixBars = (harmonicMerge && effectiveBpmDiff <= 6.0f) ? 8 : (harmonicMerge ? 6 : 4);
+            double duration = Math.Clamp(mixBars * barLenB, 4.5, 16.5);
 
             // 2. Choose structural Exit Anchor on Track A and refine it against lyric boundaries
             var chosenExit = ChooseStructuralExit(current);
@@ -123,19 +124,35 @@ namespace AIDJ.Core.Services
                 double bVocalSecsInIntro = ComputeActiveVocalSeconds(next.Lyrics, candidateStartB, dropAnchorB);
 
                 // If Track B has heavy intro vocals (> 2.2s) BEFORE dropAnchorB, but has a clean vocal-free intro
-                // before firstLyricB (e.g. Mwaki 0..8.1s, French Montana 0..15.0s), finish the blend at firstLyricB!
+                // before firstLyricB (e.g. Mwaki 0..8.1s, French Montana 0..15.0s):
                 if (bVocalSecsInIntro > 2.2 && firstLyricB >= 3.5)
                 {
-                    dropAnchorB = firstLyricB;
-                    if (duration > dropAnchorB)
-                        duration = Math.Max(3.5, dropAnchorB);
+                    if (harmonicMerge && effectiveBpmDiff <= 6.0f && firstLyricB >= 6.5)
+                    {
+                        // Pro 8-bar DJ HarmonicBlend:
+                        // First half (0..firstLyricB): Track A finishes its full chorus over Track B's vocal-free intro.
+                        // Midpoint (firstLyricB): Vocal-Stem Mute on A + 3-Band EQ Bass-Swap!
+                        // Second half: Track B's groove & vocals own the mix while Track A's instrumental feathers out!
+                        duration = Math.Clamp(barLenB * 8.0, firstLyricB + 4.0, 16.5);
+                        startOffsetB = 0.0;
+                        dropAnchorB = firstLyricB;
+                        entryReasonB = $"8-bar HarmonicBlend (vocal-free intro 0..{firstLyricB:F1}s -> bass-swap @vocals)";
+                        style = "HarmonicBlend";
+                        LastPatternBeats = 32;
+                    }
+                    else
+                    {
+                        dropAnchorB = firstLyricB;
+                        if (duration > dropAnchorB)
+                            duration = Math.Max(3.5, dropAnchorB);
 
-                    // Cap overlap to 4 bars so dense mids/vocals don't linger too long
-                    duration = Math.Min(duration, Math.Clamp(barLenB * 4.0, 4.0, 9.0));
-                    startOffsetB = Math.Max(0.0, dropAnchorB - duration);
-                    entryReasonB = $"Vocal-free intro -> first vocal @{dropAnchorB:F1}s";
-                    style = harmonicMerge ? "HarmonicBlend" : "VocalSafeBlend";
-                    LastPatternBeats = (int)Math.Round(duration / (barLenB / 4.0));
+                        // Cap overlap to 4 bars so dense mids/vocals don't linger too long
+                        duration = Math.Min(duration, Math.Clamp(barLenB * 4.0, 4.0, 9.0));
+                        startOffsetB = Math.Max(0.0, dropAnchorB - duration);
+                        entryReasonB = $"Vocal-free intro -> first vocal @{dropAnchorB:F1}s";
+                        style = harmonicMerge ? "HarmonicBlend" : "VocalSafeBlend";
+                        LastPatternBeats = (int)Math.Round(duration / (barLenB / 4.0));
+                    }
                 }
                 else
                 {
@@ -197,7 +214,7 @@ namespace AIDJ.Core.Services
                 int bars = Math.Max(2, (int)Math.Round(duration / barLenA));
                 // Prefer even bar counts (2, 4, 6, 8) for natural 4/4 phrasing
                 if (bars > 2 && bars % 2 == 1) bars++;
-                duration = Math.Clamp(bars * barLenA, 3.2, 16.0);
+                duration = Math.Clamp(bars * barLenA, 3.2, 16.5);
                 exitAnchorA = startOffsetA + duration;
             }
 
@@ -340,21 +357,10 @@ namespace AIDJ.Core.Services
                     }
                 }
 
-                // Keep B 100% phase-locked to A's BPM while both drums are playing (0..80%),
-                // then smoothly glide B back to 100% native BPM during the final 20% after A is faded out!
-                float tempoB = 100f;
-                if (isBeatmatched)
-                {
-                    if (progress < 0.80)
-                    {
-                        tempoB = lockedTempoB;
-                    }
-                    else
-                    {
-                        double tp = (progress - 0.80) / 0.20;
-                        tempoB = lockedTempoB + (float)(tp * (100f - lockedTempoB));
-                    }
-                }
+                // Keep B 100% phase-locked to A's BPM for the ENTIRE transition overlap (0..100%)!
+                // Never drift off-grid while Track A is still audible — TransitionRenderer & TransitionService
+                // smoothly glide B back to 100% native BPM during lead-out AFTER Track A is 100% muted!
+                float tempoB = isBeatmatched ? lockedTempoB : 100f;
 
                 // Smooth phrase-safe Vocal Stem mute curve on Track A (0.45s fade right after last clean vocal line!)
                 float vocalVolA = 1.0f;

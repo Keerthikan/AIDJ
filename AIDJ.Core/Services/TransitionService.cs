@@ -147,16 +147,36 @@ namespace AIDJ.Core.Services
                 lastTime = p.TimeSeconds;
             }
 
-            // Fjern EQ-filtrene på B og sæt tempo til præcis 0% så B spiller rent videre
+            // Fjern EQ-filtrene på B, stop A helt, og lad B's tempo glide roligt tilbage til 0% EFTER A er ude!
             if (fxLowB != 0) Bass.ChannelRemoveFX(incomingHandle, fxLowB);
             if (fxMidB != 0) Bass.ChannelRemoveFX(incomingHandle, fxMidB);
-            Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Tempo, 0f);
             Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Volume, 1f);
 
             // Finish: fade A completely out and let B continue
             Bass.ChannelSetAttribute(outgoingHandle, ChannelAttribute.Volume, 0);
             Bass.ChannelStop(outgoingHandle);
             Bass.StreamFree(outgoingHandle);
+
+            float finalTempoDelta = spec.Points[spec.Points.Count - 1].TempoPercentB - 100f;
+            if (System.Math.Abs(finalTempoDelta) > 0.1f)
+            {
+                // Non-blocking 4-second transparent tempo glide back to native BPM
+                _ = Task.Run(async () =>
+                {
+                    const int glideSteps = 20;
+                    for (int g = 1; g <= glideSteps; g++)
+                    {
+                        float d = finalTempoDelta * (1f - (float)g / glideSteps);
+                        Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Tempo, d);
+                        await Task.Delay(200);
+                    }
+                    Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Tempo, 0f);
+                });
+            }
+            else
+            {
+                Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Tempo, 0f);
+            }
         }
     }
 }

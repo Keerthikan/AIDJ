@@ -74,7 +74,8 @@ namespace AIDJ
                     string renderDir = renderTransitions
                         ? Path.Combine(Path.GetDirectoryName(libraryPath) ?? Directory.GetCurrentDirectory(), "RenderedTransitions")
                         : null;
-                    RunSimulation(library, renderDir);
+                    HashSet<int> onlySteps = ParseOnlySteps(args);
+                    RunSimulation(library, renderDir, onlySteps);
                     return;
                 }
 
@@ -148,7 +149,20 @@ namespace AIDJ
             }
         }
 
-        private static void RunSimulation(List<TrackData> library, string renderOutputDir = null)
+        private static HashSet<int> ParseOnlySteps(string[] args)
+        {
+            if (args == null) return null;
+            var arg = args.FirstOrDefault(a => a.StartsWith("--only=", StringComparison.OrdinalIgnoreCase));
+            if (string.IsNullOrEmpty(arg)) return null;
+            var set = new HashSet<int>();
+            foreach (var part in arg.Substring("--only=".Length).Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (int.TryParse(part.Trim(), out int n)) set.Add(n);
+            }
+            return set.Count > 0 ? set : null;
+        }
+
+        private static void RunSimulation(List<TrackData> library, string renderOutputDir = null, HashSet<int> onlySteps = null)
         {
             Console.WriteLine($"\n================ LIBRARY ANALYSIS ({library.Count} tracks) ================");
             foreach (var t in library.OrderBy(x => x.Bpm))
@@ -179,9 +193,12 @@ namespace AIDJ
             if (!string.IsNullOrEmpty(renderOutputDir))
             {
                 Directory.CreateDirectory(renderOutputDir);
-                foreach (var oldWav in Directory.GetFiles(renderOutputDir, "*.wav"))
+                if (onlySteps == null)
                 {
-                    try { File.Delete(oldWav); } catch { }
+                    foreach (var oldWav in Directory.GetFiles(renderOutputDir, "*.wav"))
+                    {
+                        try { File.Delete(oldWav); } catch { }
+                    }
                 }
             }
 
@@ -258,12 +275,12 @@ namespace AIDJ
                 if (vocalsB.Count > 0)
                     Console.WriteLine($"    B vocals: " + string.Join(" / ", vocalsB.Take(3).Select(l => $"[{l.Start:F1}-{l.End:F1}s] \"{l.Text}\"")));
 
-                if (!string.IsNullOrEmpty(renderOutputDir))
+                if (!string.IsNullOrEmpty(renderOutputDir) && (onlySteps == null || onlySteps.Contains(step)))
                 {
                     string safeA = SanitizeFileName(current.Title);
                     string safeB = SanitizeFileName(next.Title);
                     string wavPath = Path.Combine(renderOutputDir, $"{step:D2}_{safeA}_to_{safeB}.wav");
-                    bool ok = TransitionRenderer.RenderToWav(current, next, spec, wavPath, leadInSec: 4.0, leadOutSec: 4.0);
+                    bool ok = TransitionRenderer.RenderToWav(current, next, spec, wavPath, leadInSec: 4.0, leadOutSec: 5.0);
                     Console.WriteLine(ok
                         ? $"  🎵 Rendered WAV: {wavPath}"
                         : $"  ❌ Failed to render WAV: {wavPath}");
