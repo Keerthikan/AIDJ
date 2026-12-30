@@ -1052,19 +1052,19 @@ namespace AIDJ.Core.Services
                 float lowA = t < swapDur ? (float)(-24.0 * (t / swapDur)) : -24f;
                 float lowB = t < swapDur * 0.5 ? (float)(-18.0 * (1.0 - t / (swapDur * 0.5))) : 0f;
 
-                // Track A's vocal stem envelope: sits glued inside the mix at 0.76 (-1.5 dB vs 0.90) so it never sounds pasted-on
-                float vocalVolA = 0.76f;
+                // Track A's vocal stem envelope: normalized to 1.0 (TransitionRenderer auto-balances RMS against Track B's instrumental!)
+                float vocalVolA = 1.0f;
                 if (duckStartRel >= 0 && duckEndRel > duckStartRel)
                 {
                     double duckIn = Math.Max(0.0, duckStartRel - 0.25);
                     double duckOut = Math.Max(duckIn + 0.5, duckEndRel - 0.08);
                     const double duckFade = 0.25;
                     if (t >= duckIn && t < duckIn + duckFade)
-                        vocalVolA = 0.76f * (float)Math.Cos(((t - duckIn) / duckFade) * Math.PI * 0.5);
+                        vocalVolA = (float)Math.Cos(((t - duckIn) / duckFade) * Math.PI * 0.5);
                     else if (t >= duckIn + duckFade && t < duckOut)
                         vocalVolA = 0.0f;
                     else if (t >= duckOut && t < duckOut + 0.08)
-                        vocalVolA = 0.76f * (float)Math.Sin(((t - duckOut) / 0.08) * Math.PI * 0.5);
+                        vocalVolA = (float)Math.Sin(((t - duckOut) / 0.08) * Math.PI * 0.5);
                 }
 
                 const double fadeA = 0.30;

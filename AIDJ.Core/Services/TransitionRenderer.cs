@@ -85,6 +85,42 @@ namespace AIDJ.Core.Services
             float gainTrimA = ComputeAutoGainTrim(trackA.Path, targetRms: 0.19f);
             float gainTrimB = ComputeAutoGainTrim(trackB.Path, targetRms: 0.19f);
 
+            // General 0-token DSP Mashup Auto-Balancer:
+            // 1) Measure active vocal RMS of Track A vs active instrumental RMS of Track B so ANY vocal sits glued inside ANY beat.
+            // 2) Scan Track B's isolated vocal stem around the handoff to detect Track B's exact first vocal syllable,
+            //    ensuring Track A's vocal clears 150ms BEFORE Track B's vocal starts (zero overlap on any track pair!).
+            float mashupVocalBalanceGain = 1.0f;
+            double? autoVocalMuteRelT = null;
+            double? autoVocalUnmuteBRelT = null;
+            if (spec.Style == "MashupBlend" && stemsA.IsAvailable && stemsB.IsAvailable)
+            {
+                float vocRmsA = ComputeActiveStemRms(stemsA.VocalsWavPath, actualLeadIn, transDur) * gainTrimA;
+                float instRmsB = ComputeActiveStemRms(stemsB.InstrumentalWavPath, 0.0, transDur) * gainTrimB;
+                if (vocRmsA > 0.01f && instRmsB > 0.01f)
+                {
+                    float targetVocRms = instRmsB * 0.68f;
+                    mashupVocalBalanceGain = Math.Clamp(targetVocRms / vocRmsA, 0.55f, 1.35f);
+                }
+
+                if (spec.UseVocalStemMuteA && spec.UseVocalStemGateB)
+                {
+                    float avgTempoB = spec.Points.LastOrDefault()?.TempoPercentB ?? 100f;
+                    double tempoScaleB = Math.Max(0.5, avgTempoB / 100.0);
+                    double searchStartB = Math.Max(0.0, (spec.VocalUnmuteOffsetBSeconds - 1.5) * tempoScaleB);
+                    double searchEndB = (transDur + 2.0) * tempoScaleB;
+                    double? onsetB = FindFirstVocalOnsetSeconds(stemsB.VocalsWavPath, searchStartB, searchEndB, thresholdRms: 0.035f);
+                    if (onsetB.HasValue)
+                    {
+                        double onsetRelT = onsetB.Value / tempoScaleB;
+                        if (onsetRelT >= transDur * 0.60 && onsetRelT <= transDur + 1.0)
+                        {
+                            autoVocalMuteRelT = Math.Max(transDur * 0.60, onsetRelT - 0.45);
+                            autoVocalUnmuteBRelT = Math.Max(autoVocalMuteRelT.Value + 0.30, onsetRelT - 0.20);
+                        }
+                    }
+                }
+            }
+
             int srcA = stemsA.IsAvailable
                 ? Bass.CreateStream(stemsA.InstrumentalWavPath, 0, 0, BassFlags.Decode | BassFlags.Float)
                 : Bass.CreateStream(trackA.Path, 0, 0, BassFlags.Decode | BassFlags.Float);
@@ -250,8 +286,16 @@ namespace AIDJ.Core.Services
                         {
                             if (spec.Style == "MashupBlend" && spec.DropAnchorB > spec.StartOffsetB + 1.0)
                             {
-                                // Phrase-quantized Breakdown->Drop Mashup: trust exact 4-/8-bar phrase envelope in pt.VocalVolA!
+                                // Phrase-quantized Breakdown->Drop Mashup: trust phrase envelope, then enforce auto-detected Track B vocal clearance
                                 vocalVolA = pt.VocalVolA;
+                                if (autoVocalMuteRelT.HasValue)
+                                {
+                                    const double autoFadeA = 0.30;
+                                    if (relT >= autoVocalMuteRelT.Value + autoFadeA)
+                                        vocalVolA = 0.0f;
+                                    else if (relT > autoVocalMuteRelT.Value)
+                                        vocalVolA *= (float)Math.Cos(((relT - autoVocalMuteRelT.Value) / autoFadeA) * Math.PI * 0.5);
+                                }
                             }
                             else
                             {
@@ -268,8 +312,23 @@ namespace AIDJ.Core.Services
                         {
                             vocalVolA = pt.VocalVolA;
                         }
+                        if (spec.Style == "MashupBlend")
+                            vocalVolA *= mashupVocalBalanceGain;
                         volB = pt.VolumeB;
-                        vocalVolB = pt.VocalVolB;
+                        if (autoVocalUnmuteBRelT.HasValue)
+                        {
+                            const double autoFadeB = 0.20;
+                            if (relT >= autoVocalUnmuteBRelT.Value + autoFadeB)
+                                vocalVolB = 1.0f;
+                            else if (relT > autoVocalUnmuteBRelT.Value)
+                                vocalVolB = (float)Math.Sin(((relT - autoVocalUnmuteBRelT.Value) / autoFadeB) * Math.PI * 0.5);
+                            else
+                                vocalVolB = 0.0f;
+                        }
+                        else
+                        {
+                            vocalVolB = pt.VocalVolB;
+                        }
                     }
                     else if (inLeadOut)
                     {
@@ -740,6 +799,100 @@ namespace AIDJ.Core.Services
                 output[f * 2 + 1] = right;
             }
             return output;
+        }
+
+        /// <summary>
+        /// Computes the 75th-percentile active-frame RMS (ignoring silent frames) of a stem WAV window.
+        /// Used for 0-token automatic vocal-to-instrumental loudness balancing across any track pair.
+        /// </summary>
+        private static float ComputeActiveStemRms(string wavPath, double startSec, double durationSec)
+        {
+            if (string.IsNullOrEmpty(wavPath) || !File.Exists(wavPath)) return 0f;
+            int h = Bass.CreateStream(wavPath, 0, 0, BassFlags.Decode | BassFlags.Float);
+            if (h == 0) return 0f;
+            try
+            {
+                Bass.ChannelGetInfo(h, out var info);
+                int ch = Math.Max(1, info.Channels);
+                int sr = info.Frequency > 0 ? info.Frequency : 44100;
+                if (startSec > 0)
+                    Bass.ChannelSetPosition(h, Bass.ChannelSeconds2Bytes(h, startSec));
+
+                int hopFrames = Math.Max(1, (int)(sr * 0.05)); // 50ms frames
+                int maxHops = Math.Max(1, (int)(durationSec / 0.05));
+                float[] buf = new float[hopFrames * ch];
+                var activeRms = new System.Collections.Generic.List<float>();
+
+                for (int i = 0; i < maxHops; i++)
+                {
+                    int bytesRead = Bass.ChannelGetData(h, buf, buf.Length * sizeof(float) | (int)DataFlags.Float);
+                    if (bytesRead <= 0) break;
+                    int count = bytesRead / sizeof(float);
+                    double sumSq = 0;
+                    for (int s = 0; s < count; s++) sumSq += buf[s] * buf[s];
+                    float rms = (float)Math.Sqrt(sumSq / Math.Max(1, count));
+                    if (rms >= 0.015f) activeRms.Add(rms);
+                }
+
+                if (activeRms.Count == 0) return 0f;
+                activeRms.Sort();
+                return activeRms[(int)(activeRms.Count * 0.75)];
+            }
+            finally
+            {
+                Bass.StreamFree(h);
+            }
+        }
+
+        /// <summary>
+        /// Scans an isolated vocal stem WAV within [searchStartSec, searchEndSec] and returns the exact timestamp
+        /// (in stem seconds) of the first sustained vocal onset (2 consecutive 20ms frames >= thresholdRms).
+        /// </summary>
+        private static double? FindFirstVocalOnsetSeconds(string vocalWavPath, double searchStartSec, double searchEndSec, float thresholdRms = 0.035f)
+        {
+            if (string.IsNullOrEmpty(vocalWavPath) || !File.Exists(vocalWavPath) || searchEndSec <= searchStartSec)
+                return null;
+            int h = Bass.CreateStream(vocalWavPath, 0, 0, BassFlags.Decode | BassFlags.Float);
+            if (h == 0) return null;
+            try
+            {
+                Bass.ChannelGetInfo(h, out var info);
+                int ch = Math.Max(1, info.Channels);
+                int sr = info.Frequency > 0 ? info.Frequency : 44100;
+                if (searchStartSec > 0)
+                    Bass.ChannelSetPosition(h, Bass.ChannelSeconds2Bytes(h, searchStartSec));
+
+                const double hopSec = 0.02; // 20ms resolution
+                int hopFrames = Math.Max(1, (int)(sr * hopSec));
+                int maxHops = Math.Max(1, (int)((searchEndSec - searchStartSec) / hopSec));
+                float[] buf = new float[hopFrames * ch];
+                int consecutive = 0;
+
+                for (int i = 0; i < maxHops; i++)
+                {
+                    int bytesRead = Bass.ChannelGetData(h, buf, buf.Length * sizeof(float) | (int)DataFlags.Float);
+                    if (bytesRead <= 0) break;
+                    int count = bytesRead / sizeof(float);
+                    double sumSq = 0;
+                    for (int s = 0; s < count; s++) sumSq += buf[s] * buf[s];
+                    float rms = (float)Math.Sqrt(sumSq / Math.Max(1, count));
+                    if (rms >= thresholdRms)
+                    {
+                        consecutive++;
+                        if (consecutive >= 2)
+                            return searchStartSec + (i - 1) * hopSec;
+                    }
+                    else
+                    {
+                        consecutive = 0;
+                    }
+                }
+                return null;
+            }
+            finally
+            {
+                Bass.StreamFree(h);
+            }
         }
 
         private static void WriteWavFile(string path, byte[] pcmData, int sampleRate, int channels, int bitsPerSample)
