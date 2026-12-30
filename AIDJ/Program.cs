@@ -196,25 +196,32 @@ namespace AIDJ
 
         private static void RunMashupDemo(List<TrackData> library, string renderOutputDir)
         {
-            Console.WriteLine("\n================ ACAPELLA-OVER-BEAT MASHUP DEMO ================");
-            var godsPlan = library.FirstOrDefault(t => t.Title.Contains("God", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(t.Path).Contains("God", StringComparison.OrdinalIgnoreCase));
-            var loveMe = library.FirstOrDefault(t => t.Title.Contains("Love Me", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(t.Path).Contains("Love_Me", StringComparison.OrdinalIgnoreCase));
+            Console.WriteLine("\n================ KEY-MATCHED ACAPELLA-OVER-BEAT MASHUP DEMO ================");
+            Directory.CreateDirectory(renderOutputDir);
 
-            if (godsPlan == null || loveMe == null)
+            void RenderPair(TrackData trackA, TrackData trackB, string fileName)
             {
-                Console.WriteLine("Could not find 'Gods Plan' and 'Love Me' in MusicLibrary.");
-                return;
+                if (trackA == null || trackB == null) return;
+                var spec = HeuristicTransitionPlanner.PlanMashupBlend(trackA, trackB);
+                Console.WriteLine($"\n--- Mashup: {trackA.Title} (Vocal) x {trackB.Title} (Instrumental) ---");
+                Console.WriteLine($"  Track A (Vocal):        {trackA.Title} (BPM={trackA.Bpm:F1}, Key={trackA.Key}) @ StartA={spec.StartOffsetA:F2}s | PitchA={spec.VocalPitchShiftSemitonesA:+0;-0;0}st");
+                Console.WriteLine($"  Track B (Instrumental): {trackB.Title} (BPM={trackB.Bpm:F1}, Key={trackB.Key}) @ StartB={spec.StartOffsetB:F2}s | PitchB={spec.PitchShiftSemitonesB:+0;-0;0}st");
+                Console.WriteLine($"  Plan: Dur={spec.DurationSeconds:F2}s | {spec.EntryReasonB}");
+                if (spec.VocalDuckStartSeconds > 0)
+                    Console.WriteLine($"  Breakdown Duck: Vocal A pulls out [{spec.VocalDuckStartSeconds:F1}s..{spec.VocalDuckEndSeconds:F1}s] -> returns on Drop!");
+
+                string wavPath = Path.Combine(renderOutputDir, fileName);
+                bool ok = TransitionRenderer.RenderToWav(trackA, trackB, spec, wavPath, leadInSec: 4.0, leadOutSec: 6.0);
+                Console.WriteLine(ok ? $"  🎵 Rendered WAV: {wavPath}" : $"  ❌ Failed: {wavPath}");
             }
 
-            Directory.CreateDirectory(renderOutputDir);
-            var spec = HeuristicTransitionPlanner.PlanMashupBlend(godsPlan, loveMe);
-            Console.WriteLine($"  Track A (Acapella): {godsPlan.Title} (BPM={godsPlan.Bpm:F1}) @ StartA={spec.StartOffsetA:F2}s");
-            Console.WriteLine($"  Track B (Beat):     {loveMe.Title} (BPM={loveMe.Bpm:F1}) @ StartB={spec.StartOffsetB:F2}s");
-            Console.WriteLine($"  Duration: {spec.DurationSeconds:F2}s | MuteA=@{spec.VocalMuteOffsetSeconds:F2}s | UnmuteB=@{spec.VocalUnmuteOffsetBSeconds:F2}s");
+            var godsPlan = library.FirstOrDefault(t => t.Title.Contains("God", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(t.Path).Contains("God", StringComparison.OrdinalIgnoreCase));
+            var loveMe = library.FirstOrDefault(t => Path.GetFileName(t.Path).Contains("JMSN", StringComparison.OrdinalIgnoreCase));
+            RenderPair(godsPlan, loveMe, "mashup_01_Gods_Plan_x_JMSN_Love_Me.wav");
 
-            string wavPath = Path.Combine(renderOutputDir, "mashup_01_Gods_Plan_x_JMSN_Love_Me.wav");
-            bool ok = TransitionRenderer.RenderToWav(godsPlan, loveMe, spec, wavPath, leadInSec: 4.0, leadOutSec: 6.0);
-            Console.WriteLine(ok ? $"  🎵 Rendered WAV: {wavPath}" : $"  ❌ Failed: {wavPath}");
+            var itsThatTime = library.FirstOrDefault(t => t.Title.Contains("That Time", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(t.Path).Contains("That_Time", StringComparison.OrdinalIgnoreCase));
+            var memories = library.FirstOrDefault(t => t.Title.Contains("Memor", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(t.Path).Contains("Memor", StringComparison.OrdinalIgnoreCase));
+            RenderPair(itsThatTime, memories, "mashup_02_Its_That_Time_x_Memories.wav");
         }
 
         private static void RunWordplayDemo(List<TrackData> library, string renderOutputDir)

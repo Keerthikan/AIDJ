@@ -88,7 +88,7 @@ namespace AIDJ.Core.Services
             int srcA = stemsA.IsAvailable
                 ? Bass.CreateStream(stemsA.InstrumentalWavPath, 0, 0, BassFlags.Decode | BassFlags.Float)
                 : Bass.CreateStream(trackA.Path, 0, 0, BassFlags.Decode | BassFlags.Float);
-            int srcAVoc = stemsA.IsAvailable
+            int srcAVocDecode = stemsA.IsAvailable
                 ? Bass.CreateStream(stemsA.VocalsWavPath, 0, 0, BassFlags.Decode | BassFlags.Float)
                 : 0;
             int srcBDecode = stemsB.IsAvailable
@@ -100,20 +100,36 @@ namespace AIDJ.Core.Services
             if (srcA == 0 || srcBDecode == 0)
             {
                 if (srcA != 0) Bass.StreamFree(srcA);
-                if (srcAVoc != 0) Bass.StreamFree(srcAVoc);
+                if (srcAVocDecode != 0) Bass.StreamFree(srcAVocDecode);
                 if (srcBDecode != 0) Bass.StreamFree(srcBDecode);
                 if (srcBVocDecode != 0) Bass.StreamFree(srcBVocDecode);
                 return false;
             }
 
+            // Wrap srcAVocDecode in BassFx.TempoCreate when key pitch-shifting is requested (e.g. +3st for 7A -> 4A mashups!)
+            int srcAVoc = srcAVocDecode;
+            if (srcAVocDecode != 0 && Math.Abs(spec.VocalPitchShiftSemitonesA) > 0.05f)
+            {
+                int pitchedVoc = BassFx.TempoCreate(srcAVocDecode, BassFlags.Decode | BassFlags.FxFreeSource);
+                if (pitchedVoc != 0)
+                {
+                    srcAVoc = pitchedVoc;
+                    Bass.ChannelSetAttribute(srcAVoc, ChannelAttribute.Pitch, spec.VocalPitchShiftSemitonesA);
+                }
+            }
+
             int srcB = BassFx.TempoCreate(srcBDecode, BassFlags.Decode | BassFlags.FxFreeSource);
             if (srcB == 0) srcB = srcBDecode;
+            if (Math.Abs(spec.PitchShiftSemitonesB) > 0.05f)
+                Bass.ChannelSetAttribute(srcB, ChannelAttribute.Pitch, spec.PitchShiftSemitonesB);
 
             int srcBVoc = 0;
             if (srcBVocDecode != 0)
             {
                 srcBVoc = BassFx.TempoCreate(srcBVocDecode, BassFlags.Decode | BassFlags.FxFreeSource);
                 if (srcBVoc == 0) srcBVoc = srcBVocDecode;
+                if (Math.Abs(spec.PitchShiftSemitonesB) > 0.05f)
+                    Bass.ChannelSetAttribute(srcBVoc, ChannelAttribute.Pitch, spec.PitchShiftSemitonesB);
             }
 
             try
@@ -149,6 +165,11 @@ namespace AIDJ.Core.Services
 
                 using var pcmStream = new MemoryStream();
                 using var writer = new BinaryWriter(pcmStream);
+
+                // Optional stereo room reverb for Vocal Mix-Glue in MashupBlend / WordplayInterplay
+                var vocalReverbA = (srcAVoc != 0 && (spec.Style == "MashupBlend" || spec.Style == "WordplayInterplay"))
+                    ? new StereoRoomReverb(SampleRate, decay: 0.52f, damp: 0.48f)
+                    : null;
 
                 int totalChunks = (int)Math.Ceiling(totalDur / ChunkSeconds);
                 for (int c = 0; c < totalChunks; c++)
@@ -193,21 +214,18 @@ namespace AIDJ.Core.Services
                                 if (fxHpA != 0) Bass.FXSetParameters(fxHpA, hpA);
                             }
 
-                            // Gentle HighShelf de-harshing (-3.0 dB @ 4800 Hz) on isolated ONNX vocal stem
-                            // so separated vocals sound warm and glued instead of thin/metallic!
+                            // Vocal Mix-Glue EQ on isolated ONNX vocal stem:
+                            // 1) HighPass @ 175 Hz (cleans low-end kick bleed)
+                            // 2) HighShelf de-harshing -4.5 dB @ 4200 Hz (warms & tames ONNX metallic sheen so vocals sit INSIDE the beat!)
                             if (srcAVoc != 0)
                             {
-                                int fxDeharsh = Bass.ChannelSetFX(srcAVoc, EffectType.BQF, 1);
+                                int fxHpVoc = Bass.ChannelSetFX(srcAVoc, EffectType.BQF, 1);
+                                if (fxHpVoc != 0)
+                                    Bass.FXSetParameters(fxHpVoc, new BQFParameters { lFilter = BQFType.HighPass, fCenter = 175f, fGain = 0f, fBandwidth = 1f });
+
+                                int fxDeharsh = Bass.ChannelSetFX(srcAVoc, EffectType.BQF, 2);
                                 if (fxDeharsh != 0)
-                                {
-                                    Bass.FXSetParameters(fxDeharsh, new BQFParameters
-                                    {
-                                        lFilter = BQFType.HighShelf,
-                                        fCenter = 4800f,
-                                        fGain = -3.0f,
-                                        fS = 0.7f
-                                    });
-                                }
+                                    Bass.FXSetParameters(fxDeharsh, new BQFParameters { lFilter = BQFType.HighShelf, fCenter = 4200f, fGain = -4.5f, fS = 0.7f });
                             }
                         }
                         else
@@ -224,13 +242,14 @@ namespace AIDJ.Core.Services
                         volA = pt.VolumeA;
                         if (stemsA.IsAvailable && spec.UseVocalStemMuteA)
                         {
-                            const double muteFade = 0.40;
+                            // Respect pt.VocalVolA (including MashupBlend breakdown ducking), AND snap final vocal exit
+                            // to an audio-verified quiet vocal pause so we never chop a lyric line mid-sentence!
+                            vocalVolA = spec.Style == "MashupBlend" ? pt.VocalVolA : 1.0f;
+                            const double muteFade = 0.45;
                             if (relT >= audioSnappedMuteRelT + muteFade)
                                 vocalVolA = 0.0f;
                             else if (relT > audioSnappedMuteRelT)
-                                vocalVolA = (float)Math.Cos(((relT - audioSnappedMuteRelT) / muteFade) * Math.PI * 0.5);
-                            else
-                                vocalVolA = 1.0f;
+                                vocalVolA *= (float)Math.Cos(((relT - audioSnappedMuteRelT) / muteFade) * Math.PI * 0.5);
                         }
                         else
                         {
@@ -336,11 +355,18 @@ namespace AIDJ.Core.Services
                         }
 
                         // In MashupBlend mode, Track A's vocal stem runs INDEPENDENTLY of Track A's instrumental volume
-                        // (so Track A's beat can cut to 0 while Track A's acapella rides at 100% over Track B's beat!).
+                        // (so Track A's beat can glide to 0 while Track A's pitch-matched acapella rides over Track B's beat!).
                         float vocGainA = spec.Style == "MashupBlend"
                             ? (inLeadIn ? 1.0f : vocalVolA)
                             : (volA * vocalVolA);
-                        float mixA = ((sampleA * volA) + (sampleAVoc * vocGainA)) * gainTrimA;
+                        float dryVocA = sampleAVoc * vocGainA;
+                        if (vocalReverbA != null && !inLeadIn)
+                        {
+                            int ch = i % Channels;
+                            float wet = vocalReverbA.ProcessSample(dryVocA, ch);
+                            dryVocA = dryVocA * 0.92f + wet * 0.18f;
+                        }
+                        float mixA = ((sampleA * volA) + dryVocA) * gainTrimA;
                         float mixB = ((sampleB * volB) + (sampleBVoc * volB * vocalVolB)) * gainTrimB;
                         float s = SoftLimitMaster(mixA + mixB + cueMix);
 
@@ -493,6 +519,80 @@ namespace AIDJ.Core.Services
             finally
             {
                 Bass.StreamFree(handle);
+            }
+        }
+
+        /// <summary>
+        /// Lightweight cross-platform stereo Schroeder/Freeverb room reverb (4 damped combs + 2 allpasses per channel)
+        /// used as Vocal Mix-Glue so isolated ONNX acapellas sit naturally inside an incoming instrumental.
+        /// </summary>
+        private sealed class StereoRoomReverb
+        {
+            private readonly float[][][] _combBufs;
+            private readonly int[][] _combIdx;
+            private readonly float[][] _combLp;
+            private readonly float[][][] _apBufs;
+            private readonly int[][] _apIdx;
+            private readonly float _decay;
+            private readonly float _damp;
+
+            public StereoRoomReverb(int sampleRate, float decay = 0.52f, float damp = 0.48f)
+            {
+                _decay = decay;
+                _damp = damp;
+                double scale = sampleRate / 44100.0;
+                int[] combBase = { 1116, 1188, 1277, 1356 };
+                int[] apBase = { 225, 556 };
+
+                _combBufs = new float[2][][];
+                _combIdx = new int[2][];
+                _combLp = new float[2][];
+                _apBufs = new float[2][][];
+                _apIdx = new int[2][];
+
+                for (int ch = 0; ch < 2; ch++)
+                {
+                    int spread = ch == 1 ? 23 : 0;
+                    _combBufs[ch] = new float[combBase.Length][];
+                    _combIdx[ch] = new int[combBase.Length];
+                    _combLp[ch] = new float[combBase.Length];
+                    for (int k = 0; k < combBase.Length; k++)
+                        _combBufs[ch][k] = new float[Math.Max(16, (int)((combBase[k] + spread) * scale))];
+
+                    _apBufs[ch] = new float[apBase.Length][];
+                    _apIdx[ch] = new int[apBase.Length];
+                    for (int k = 0; k < apBase.Length; k++)
+                        _apBufs[ch][k] = new float[Math.Max(16, (int)((apBase[k] + spread) * scale))];
+                }
+            }
+
+            public float ProcessSample(float input, int ch)
+            {
+                int c = ch & 1;
+                float sum = 0f;
+                for (int k = 0; k < _combBufs[c].Length; k++)
+                {
+                    var buf = _combBufs[c][k];
+                    int idx = _combIdx[c][k];
+                    float y = buf[idx];
+                    _combLp[c][k] = y * (1f - _damp) + _combLp[c][k] * _damp;
+                    buf[idx] = input + _combLp[c][k] * _decay;
+                    _combIdx[c][k] = (idx + 1) % buf.Length;
+                    sum += y;
+                }
+
+                float v = sum * 0.25f;
+                for (int k = 0; k < _apBufs[c].Length; k++)
+                {
+                    var buf = _apBufs[c][k];
+                    int idx = _apIdx[c][k];
+                    float b = buf[idx];
+                    float outS = -v + b;
+                    buf[idx] = v + b * 0.5f;
+                    _apIdx[c][k] = (idx + 1) % buf.Length;
+                    v = outS;
+                }
+                return v;
             }
         }
 

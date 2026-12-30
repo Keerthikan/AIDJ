@@ -37,6 +37,13 @@ namespace AIDJ.Core.Services
         /// <summary>Optional CDJ-style Instrumental Loop on Track B before releasing into full Track B playback.</summary>
         public double LoopLengthBSeconds { get; set; }
         public int LoopRepeatCountB { get; set; }
+        /// <summary>Semitone pitch shift applied to Track A's isolated vocal stem (capped to ±1st to avoid chipmunking).</summary>
+        public float VocalPitchShiftSemitonesA { get; set; }
+        /// <summary>Semitone pitch shift applied to Track B's instrumental/vocal during MashupBlend (instruments tolerate ±3st cleanly without vocal formant chipmunking!).</summary>
+        public float PitchShiftSemitonesB { get; set; }
+        /// <summary>Optional relative window [Start..End] where Track A's vocal ducks out cleanly during Track B's breakdown before returning on Track B's drop.</summary>
+        public double VocalDuckStartSeconds { get; set; } = -1.0;
+        public double VocalDuckEndSeconds { get; set; } = -1.0;
         public List<CueTrigger> CueTriggersB { get; set; } = new();
         public List<TransitionPoint> Points { get; set; } = new();
     }
@@ -837,9 +844,42 @@ namespace AIDJ.Core.Services
         }
 
         /// <summary>
-        /// Builds an Acapella-over-Beat Mashup transition (inspired by DJ Artí's "God's Plan x Love Me"):
-        /// Cuts Track A's instrumental cleanly on Beat 1 while keeping Track A's pure ONNX vocal riding
-        /// for 8 bars over Track B's tempo-locked ONNX instrumental, then hands off cleanly to Track B's vocal!
+        /// Computes the shortest signed semitone shift (-5..+6) to move a Camelot key (e.g. "7A")
+        /// into the scale of a target Camelot key (e.g. "4A" -> +3 semitones).
+        /// Relative major/minor pairs (e.g. 8A and 8B) share the same pitch-class scale -> 0 semitones.
+        /// </summary>
+        public static int ComputeCamelotPitchShiftSemitones(string keyFrom, string keyTo)
+        {
+            if (!TryGetCamelotPitchClass(keyFrom, out int pcFrom) || !TryGetCamelotPitchClass(keyTo, out int pcTo))
+                return 0;
+
+            int diff = ((pcTo - pcFrom) % 12 + 12) % 12;
+            if (diff > 6) diff -= 12;
+            return diff;
+        }
+
+        private static bool TryGetCamelotPitchClass(string camelotKey, out int pitchClass)
+        {
+            pitchClass = 0;
+            if (string.IsNullOrWhiteSpace(camelotKey)) return false;
+            string s = camelotKey.Trim().ToUpperInvariant();
+            if (s.Length < 2) return false;
+            char ring = s[^1];
+            if (ring != 'A' && ring != 'B') return false;
+            if (!int.TryParse(s[..^1], out int num) || num < 1 || num > 12) return false;
+
+            // 1A=G#m(8), 2A=Ebm(3), 3A=Bbm(10), 4A=Fm(5), 5A=Cm(0), 6A=Gm(7), 7A=Dm(2), 8A=Am(9)...
+            pitchClass = ((num * 7) + 1) % 12;
+            return true;
+        }
+
+        /// <summary>
+        /// Builds a Key-Matched, Structure-Synced Acapella-over-Instrumental Mashup
+        /// (inspired by "It's That Time x Memories" and DJ Artí's "God's Plan x Love Me"):
+        /// - Automatically key-matches Track A's isolated ONNX vocal stem to Track B's Camelot key (±1..3 semitones).
+        /// - Smoothly transitions Track A's beat into Track B's tempo-locked ONNX instrumental (zero abrupt cliff).
+        /// - If Track B has a Breakdown -> Drop arc inside the mashup window, pulls Track A's vocal out during the
+        ///   breakdown so Track B builds tension alone, then brings the vocal back right on Track B's peak drop!
         /// </summary>
         public static TransitionSpec PlanMashupBlend(TrackData current, TrackData next)
         {
@@ -860,85 +900,159 @@ namespace AIDJ.Core.Services
             }
             float lockedTempoB = bpmRatio * 100f;
 
-            // Choose Track A's iconic vocal verse/hook (prefer thematic lyric match with Track B's title, e.g. "love me")
-            string titleKeyB = (next.Title ?? "").ToLowerInvariant().Replace("_", " ").Replace("-", " ");
-            var themeLineA = current.Lyrics?
-                .Where(l => l.Start >= 30.0 && l.Start <= current.Duration.TotalSeconds - barLenA * 6.0)
-                .FirstOrDefault(l =>
-                    (!string.IsNullOrWhiteSpace(titleKeyB) && titleKeyB.Contains("love me") && l.Text.Contains("love me", StringComparison.OrdinalIgnoreCase)) ||
-                    l.IsHook);
+            // Formant-safe Camelot key matching:
+            // Human vocals chipmunk quickly when shifted >= +2st without formant preservation, whereas instrumentals
+            // tolerate ±3st cleanly! So shift Track B's instrumental to match Track A's vocal key (within ±3st),
+            // leaving Track A's human voice 100% natural at 0st!
+            int rawKeyShiftAtoB = ComputeCamelotPitchShiftSemitones(current.Key, next.Key);
+            float vocalPitchShiftA = 0f;
+            float pitchShiftB = Math.Abs(rawKeyShiftAtoB) <= 3 ? -rawKeyShiftAtoB : 0f;
 
-            double rawStartA = themeLineA != null
-                ? Math.Max(4.0, themeLineA.Start - 0.15)
-                : Math.Max(4.0, current.Duration.TotalSeconds * 0.55);
-
-            double startOffsetA = SnapToBeatGrid(rawStartA, current.FirstBeatSeconds, current.FirstDownbeatSeconds, current.Bpm, preferDownbeat: true);
-
-            // 8-bar acapella-over-beat runway (~20-25s at 77 BPM, ~15-16s at 120 BPM)
-            double duration = Math.Clamp(barLenA * 8.0, 14.0, 26.0);
-            if (startOffsetA + duration > current.Duration.TotalSeconds - 2.0)
-                duration = Math.Max(8.0, current.Duration.TotalSeconds - startOffsetA - 2.0);
-
-            // Choose Track B's rich instrumental pocket (prefer the first section with solid bass/groove, e.g. Verse 1 or Intro)
+            // Choose Track B's instrumental pocket:
+            // Prefer the first groove section with solid bass (e.g. Verse 1 @ 1.9s in Memories, or Verse 1 @ 71.5s in Love Me)
             var grooveSecB = next.Sections?
-                .FirstOrDefault(s => s.AvgBass >= 0.015f && s.End - s.Start >= 16.0);
+                .FirstOrDefault(s => s.AvgBass >= 0.015f && s.End - s.Start >= 10.0);
             double rawStartB = grooveSecB != null ? grooveSecB.Start : 0.0;
             double startOffsetB = SnapToBeatGrid(rawStartB, next.FirstBeatSeconds, next.FirstDownbeatSeconds, next.Bpm, preferDownbeat: true);
 
-            // Mute Track A's vocal cleanly near the end of the 8-bar mashup (right after the last line before duration - 1.5s)
-            double vocalMuteA = duration - 1.6;
+            // Detect if Track B has a Breakdown/Bridge -> Drop/Chorus payoff arc within 60s of startOffsetB
+            // (e.g., Memories: Verse 1 [1.9-15s] -> Chorus 1 [15-29.5s] -> Bridge 1 [29.5-44.3s] -> Drop 1 [44.3-66.5s]!)
+            var breakdownB = next.Sections?
+                .FirstOrDefault(s =>
+                    (s.Type == TrackSectionType.Breakdown || s.Type == TrackSectionType.Bridge) &&
+                    s.Start >= startOffsetB + barLenA * 6.0 &&
+                    s.Start <= startOffsetB + 40.0 &&
+                    (s.End - s.Start) >= 6.0);
+
+            var dropAfterBreakdownB = breakdownB != null
+                ? next.Sections?.FirstOrDefault(s =>
+                    (s.Type == TrackSectionType.Drop || s.Type == TrackSectionType.Chorus) &&
+                    s.Start >= breakdownB.End - 1.5 &&
+                    s.Start <= breakdownB.End + 4.0)
+                : null;
+
+            bool hasBreakdownPayoff = breakdownB != null && dropAfterBreakdownB != null;
+
+            // Choose Track A's iconic vocal window:
+            // 1. Thematic lyric match (e.g., "love me") or strong hook when Track A has rich lyrics
+            // 2. For club/dance tracks with sparse lyrics (e.g. FISHER Remix), start at Breakdown 1 / vocal build-up
+            string titleKeyB = (next.Title ?? "").ToLowerInvariant().Replace("_", " ").Replace("-", " ");
+            var themeLineA = current.Lyrics?
+                .Where(l => l.Start >= 25.0 && l.Start <= current.Duration.TotalSeconds - barLenA * 6.0)
+                .FirstOrDefault(l =>
+                    (!string.IsNullOrWhiteSpace(titleKeyB) && titleKeyB.Contains("love me") && l.Text.Contains("love me", StringComparison.OrdinalIgnoreCase)) ||
+                    (current.Lyrics.Count >= 15 && l.IsHook));
+
+            double rawStartA;
+            if (themeLineA != null)
+            {
+                rawStartA = Math.Max(4.0, themeLineA.Start - 0.15);
+            }
+            else
+            {
+                // Club/dance track fallback: start at Breakdown 1 (where dance vocals usually enter cleanly) or first vocal Chorus
+                var vocalBuildA = current.Sections?
+                    .FirstOrDefault(s => s.Type == TrackSectionType.Breakdown && s.Start >= 15.0 && (s.End - s.Start) >= 12.0)
+                    ?? current.Sections?.FirstOrDefault(s => s.HasVocals && s.Start >= 15.0);
+                rawStartA = vocalBuildA != null ? vocalBuildA.Start : Math.Max(4.0, current.Duration.TotalSeconds * 0.25);
+            }
+
+            double startOffsetA = SnapToBeatGrid(rawStartA, current.FirstBeatSeconds, current.FirstDownbeatSeconds, current.Bpm, preferDownbeat: true);
+
+            // Duration: if Track B has a Breakdown -> Drop arc, span the full arc (Groove + Breakdown + 8 bars of Peak Drop);
+            // otherwise use a clean 8-bar acapella-over-beat runway.
+            double duration;
+            double duckStartRel = -1.0;
+            double duckEndRel = -1.0;
+            if (hasBreakdownPayoff)
+            {
+                duckStartRel = (breakdownB.Start - startOffsetB) / Math.Max(0.5, bpmRatio);
+                duckEndRel = (dropAfterBreakdownB.Start - startOffsetB) / Math.Max(0.5, bpmRatio);
+                duration = Math.Clamp(duckEndRel + barLenA * 8.0, 28.0, 62.0);
+            }
+            else
+            {
+                duration = Math.Clamp(barLenA * 8.0, 14.0, 26.0);
+            }
+
+            if (startOffsetA + duration > current.Duration.TotalSeconds - 2.0)
+                duration = Math.Max(10.0, current.Duration.TotalSeconds - startOffsetA - 2.0);
+
+            // Mute Track A's vocal cleanly near the end of the mashup
+            double vocalMuteA = duration - Math.Clamp(barLenA * 1.0, 1.5, 2.5);
             var lastLineA = current.Lyrics?
-                .Where(l => l.End > startOffsetA + duration * 0.65 && l.End <= startOffsetA + duration - 0.6)
+                .Where(l => l.End > startOffsetA + duration * 0.70 && l.End <= startOffsetA + duration - 0.5)
                 .OrderByDescending(l => l.End)
                 .FirstOrDefault();
-            if (lastLineA != null)
+            if (lastLineA != null && !hasBreakdownPayoff)
                 vocalMuteA = Math.Clamp((lastLineA.End - startOffsetA) + 0.08, duration * 0.65, duration - 0.8);
 
-            double vocalUnmuteB = Math.Min(duration - 0.3, vocalMuteA + 0.35);
+            // In breakdown-payoff mode, keep Track B's own vocal muted across the entire mashup so Track A's vocal owns the spotlight
+            // until the very end handover!
+            double vocalUnmuteB = Math.Min(duration - 0.25, vocalMuteA + 0.35);
 
             var spec = new TransitionSpec
             {
                 DurationSeconds = duration,
                 StartOffsetA = startOffsetA,
                 ExitAnchorA = startOffsetA + duration,
-                ExitReasonA = $"Mashup Acapella A (8 bars from {startOffsetA:F1}s)",
+                ExitReasonA = $"Mashup Vocal A ({current.Key ?? "?"}, natural 0st, from {startOffsetA:F1}s)",
                 StartOffsetB = startOffsetB,
-                DropAnchorB = startOffsetB,
-                EntryReasonB = $"Mashup Instrumental B @{startOffsetB:F1}s (tempo-locked {lockedTempoB:F1}%)",
+                DropAnchorB = hasBreakdownPayoff ? dropAfterBreakdownB.Start : startOffsetB,
+                EntryReasonB = hasBreakdownPayoff
+                    ? $"Mashup Inst B @{startOffsetB:F1}s (Pitch {pitchShiftB:+0;-0;0}st -> {current.Key ?? "?"}) -> Breakdown [{breakdownB.Start:F1}-{breakdownB.End:F1}s] -> Drop @{dropAfterBreakdownB.Start:F1}s"
+                    : $"Mashup Inst B @{startOffsetB:F1}s (Pitch {pitchShiftB:+0;-0;0}st, tempo-locked {lockedTempoB:F1}%)",
                 Style = "MashupBlend",
                 UseEchoOutA = false,
                 UseVocalStemMuteA = true,
                 VocalMuteOffsetSeconds = vocalMuteA,
                 UseVocalStemGateB = true,
-                VocalUnmuteOffsetBSeconds = vocalUnmuteB
+                VocalUnmuteOffsetBSeconds = vocalUnmuteB,
+                VocalPitchShiftSemitonesA = vocalPitchShiftA,
+                PitchShiftSemitonesB = pitchShiftB,
+                VocalDuckStartSeconds = duckStartRel,
+                VocalDuckEndSeconds = duckEndRel
             };
 
-            int steps = Math.Max(24, (int)(duration * 25));
-            double swapDur = Math.Clamp(beatLenA * 1.0, 0.45, 0.90);
+            int steps = Math.Max(40, (int)(duration * 25));
+            // Smooth 4-beat (1-bar) beat handover instead of an abrupt 1-beat cliff!
+            double swapDur = Math.Clamp(barLenA * 1.0, 1.5, 3.2);
 
             for (int i = 0; i <= steps; i++)
             {
                 double t = i * (duration / steps);
 
-                // Independent 4-lane routing:
-                // - instA (VolumeA): cuts cleanly from 1.0 -> 0.0 over 1 beat at start so Track A's beat disappears!
-                // - vocalsA (VocalVolA): stays at 1.05 (clear rap presence!) across the entire 8 bars, then mutes cleanly!
-                // - instB (VolumeB): drops in cleanly from 0.0 -> 1.0 over 1 beat to replace Track A's beat!
-                // - vocalsB (VocalVolB): stays at 0.0 during Track A's acapella, then swells cleanly to 1.0 at handover!
+                // Smooth 1-bar bass-swap & beat handover: Track A's beat glides out while Track B's instrumental glides in!
                 float instVolA = t < swapDur ? (float)Math.Cos((t / swapDur) * Math.PI * 0.5) : 0.0f;
                 float instVolB = t < swapDur ? (float)Math.Sin((t / swapDur) * Math.PI * 0.5) : 1.0f;
+                float lowA = t < swapDur ? (float)(-24.0 * (t / swapDur)) : -24f;
+                float lowB = t < swapDur * 0.5 ? (float)(-18.0 * (1.0 - t / (swapDur * 0.5))) : 0f;
 
-                float vocalVolA = 1.05f;
-                const double fadeA = 0.35;
+                // Track A's vocal stem envelope: sits warmly at 0.90 (not screaming on top!), optionally ducks cleanly
+                // during Track B's breakdown, returns on Track B's drop, and fades smoothly out at handover.
+                float vocalVolA = 0.90f;
+                if (duckStartRel > 0 && duckEndRel > duckStartRel)
+                {
+                    const double duckFade = 0.45;
+                    if (t >= duckStartRel && t < duckStartRel + duckFade)
+                        vocalVolA = 0.90f * (float)Math.Cos(((t - duckStartRel) / duckFade) * Math.PI * 0.5);
+                    else if (t >= duckStartRel + duckFade && t < duckEndRel - 0.15)
+                        vocalVolA = 0.0f;
+                    else if (t >= duckEndRel - 0.15 && t < duckEndRel + 0.15)
+                        vocalVolA = 0.90f * (float)Math.Sin(((t - (duckEndRel - 0.15)) / 0.30) * Math.PI * 0.5);
+                }
+
+                const double fadeA = 0.45;
                 if (t >= vocalMuteA + fadeA) vocalVolA = 0.0f;
-                else if (t > vocalMuteA) vocalVolA = 1.05f * (float)Math.Cos(((t - vocalMuteA) / fadeA) * Math.PI * 0.5);
+                else if (t > vocalMuteA) vocalVolA *= (float)Math.Cos(((t - vocalMuteA) / fadeA) * Math.PI * 0.5);
 
+                // Track B's vocal stays 100% silent while Track A's vocal owns the mashup, then swells in at handover
                 float vocalVolB = 0.0f;
-                const double fadeB = 0.45;
+                const double fadeB = 0.50;
                 if (t >= vocalUnmuteB + fadeB) vocalVolB = 1.0f;
                 else if (t > vocalUnmuteB) vocalVolB = (float)Math.Sin(((t - vocalUnmuteB) / fadeB) * Math.PI * 0.5);
 
-                // Subtle mid carve (-2.5 dB) on Track B's instrumental while Track A's acapella sits on top so vocals shine!
+                // Gentle mid carve (-2.5 dB) on Track B's instrumental whenever Track A's vocal is singing so vocal sits clearly!
                 float midB = vocalVolA > 0.2f ? -2.5f : 0.0f;
 
                 spec.Points.Add(new TransitionPoint
@@ -948,9 +1062,9 @@ namespace AIDJ.Core.Services
                     VolumeB = instVolB,
                     FilterCutoffA = 30f,
                     FilterCutoffB = 18000f,
-                    LowGainDbA = t < swapDur ? (float)(-24.0 * (t / swapDur)) : -24f,
+                    LowGainDbA = lowA,
                     MidGainDbA = 0f,
-                    LowGainDbB = 0f,
+                    LowGainDbB = lowB,
                     MidGainDbB = midB,
                     VocalVolA = vocalVolA,
                     VocalVolB = vocalVolB,

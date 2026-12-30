@@ -485,16 +485,14 @@ You can then:
 
 Current limitations:
 
-- **Key-matched vocal mashups:** When two same-BPM tracks sit in different Camelot keys (e.g., `7A` vs `4A`, 3 semitones apart), stems currently mix at native pitch unless pitch-shifted.
-- **Dry ONNX vocal integration:** Isolated ONNX acapellas can sound dry/pasted on top of an incoming instrumental without subtle stereo room reverb and vocal mix-glue.
-- **Live stem playback:** ONNX 2-stem separation, 2-bar instrumental looping, and `MashupBlend` are currently wired into offline WAV rendering (`TransitionRenderer.cs`); live playback (`TransitionService.cs`) uses the 3-band DJ EQ bass-swap, post-exit tempo glide, and live `C`-key CUE stabs.
+- **Formant preservation on shifted Track B vocals:** In `MashupBlend`, shifting Track B's instrumental down by ±3 semitones (`4A → 7A`) keeps Track A's vocal 100% natural, but Track B's own vocal sounds deeper if it enters before pitch returns.
+- **Phrase-complete mashup exits:** Audio-verified pause snapping can still latch onto intra-line micro-breaths; enforcing longer minimum silence windows (≥300ms) or 4-bar phrase boundaries will eliminate mid-line chops.
+- **Live stem playback:** ONNX 2-stem separation, 2-bar instrumental looping, and `MashupBlend` (with formant-safe key matching + stereo room reverb Vocal Mix-Glue) are currently wired into offline WAV rendering (`TransitionRenderer.cs`); live playback (`TransitionService.cs`) uses the 3-band DJ EQ bass-swap, post-exit tempo glide, and live `C`-key CUE stabs.
 
 Active / upcoming upgrades:
 
-- **Automatic Key Pitch-Shift for Mashups** (`BassFx` `ChannelAttribute.Pitch` for ±1–3 semitone Camelot key matching).
-- **Vocal Mix-Glue DSP** (subtle stereo reverb + HPF @ 160 Hz + high-shelf de-harshing so stem vocals sit *inside* the instrumental).
-- **Structure-Synced Viral Mashups** (riding Vocal A over Instrumental B's groove/chords, pulling Vocal A out during B's breakdown, and landing together on B's peak drop).
-- **Live stem deck support** so `MashupBlend` and vocal-stem muting work in real-time playback as well as offline rendering.
+- **Stricter phrase-boundary vocal exit snapping** (≥300ms pause + 4-bar phrase completion so mashups never clip the final vocal bar).
+- **Live stem deck support** so `MashupBlend`, key-shifted instrumentals, and vocal-stem muting work in real-time playback as well as offline rendering.
 
 ---
 
