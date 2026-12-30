@@ -2,10 +2,11 @@
 
 AIDJ is an experimental AI-powered DJ engine that:
 
-- **Preprocesses audio tracks** offline into spectral maps, BPM, Camelot key, energy, timestamped lyrics (LRCLIB + Whisper.net sync calibration), and musical structure (`Intro`, `Verse`, `Chorus`, `Drop`, `Breakdown`, `Bridge`, `Outro`).
-- **Chooses the next track** based on harmony, BPM, and energy.
-- **Plans and plays transitions** between two tracks using a heuristic, structure- and beat-aware engine with `BassFx` tempo matching.
-- **Simulates & logs mixes** (`--simulate` dry-run audit + live `L` logging) so you can inspect *why* a transition felt right or wrong.
+- **Preprocesses audio tracks** offline into spectral maps, accurate BPM + **Beat-Grid / Downbeats** (`BeatGridAnalyzer`), Camelot key, energy, audio-verified timestamped lyrics (LRCLIB + ONNX vocal-envelope sync + Whisper.net fallback), and musical structure (`Intro`, `Verse`, `Chorus`, `Drop`, `Breakdown`, `Bridge`, `Outro`).
+- **Separates vocal & instrumental stems on demand** using a lightweight CPU ONNX model (`Kim_Vocal_2.onnx`) with audio-verified **Vocal-Stem VAD** so outgoing vocals mute cleanly at genuine pauses while the instrumental groove continues.
+- **Chooses the next track** based on harmony, BPM, and energy — and reports BPM/Key gaps via a built-in **Library Health & Bridge-Track Advisor**.
+- **Plans and plays phase-locked transitions** with 8-bar `HarmonicBlend` / `VocalImmediateCut` styles, **3-band DJ EQ bass-swap** (`LowShelf` @ 180 Hz + `PeakingEQ` mid carve @ 1000 Hz), `BassFx` full-overlap tempo locking + post-exit tempo glide, LUFS auto-gain, and a soft-knee master bus limiter.
+- **Renders & audits mixes offline** (`--simulate`, `--render-transitions`, `--only=8,11,16`, `--sync-lyrics`, and the `.agents/skills/dj-critic` AI Audio Critic skill).
 
 The goal is to move from “hard-coded crossfades” to an engine that has enough musical context to make transitions that *feel* intuitive, and to be **explainable** when they don’t.
 
@@ -14,30 +15,40 @@ The goal is to move from “hard-coded crossfades” to an engine that has enoug
 ## 1. Repository structure
 
 ```text
-AIDJ.sln                  # .NET 10 solution
-AIDJ.Core/                # Analysis, models, heuristics (pure library)
+AIDJ.sln                        # .NET 10 solution
+.agents/skills/dj-critic/       # Reusable AI Audio Critic skill for auditing WAV transitions
+  SKILL.md
+
+AIDJ.Core/                      # Analysis, models, heuristics (pure library)
   Models/
     TrackData.cs
-    AnalysisContainer.cs
+    AnalysisContainer.cs        # Schema v3 (SpectralMap, BeatGrid, Lyrics, Sections, Candidates)
     TrackStructureModels.cs
   Services/
     TrackAnalysisService.cs
+    BeatGridAnalyzer.cs         # Pure-C# onset/autocorrelation BPM + Beat/Downbeat grid
     TrackStructureAnalyzer.cs
-    LyricsService.cs      # LRCLIB lookup + Whisper.net offset sync & fallback
-    NativeBassResolver.cs # Cross-platform BASS / BASS_FX / AAC loader
+    LyricsService.cs            # LRCLIB + ONNX vocal-envelope sync + Whisper.net fallback
+    StemService.cs              # Cached ONNX 2-stem separator + Vocal-Stem VAD & offset sync
+    NativeBassResolver.cs       # Cross-platform BASS / BASS_FX / AAC loader
     TrackSelection.cs
-    TransitionPlanning.cs
-    TransitionService.cs
+    TransitionPlanning.cs       # Phase-locked 8-bar HarmonicBlend, 3-band EQ & vocal mute plans
+    TransitionService.cs        # Live BASS playback with 3-band EQ & post-exit tempo glide
+    TransitionRenderer.cs       # Offline WAV renderer (LUFS auto-gain, master limiter, stems)
     DjEngine.cs
     MusicLibraryService.cs
     ITrackAnalysisService.cs
 
-AIDJ/                     # Console app + flicker-free ANSI visualizer & simulator
-  Program.cs              # Live playback + --simulate dry-run mode
+AIDJ/                           # Console app + flicker-free ANSI visualizer & CLI tools
+  Program.cs                    # Live playback + --simulate / --render-transitions / --sync-lyrics
   ConsoleVisualizer.cs
   TransitionLogger.cs
-  runtimes/               # Native BASS libraries (linux-x64, linux-arm64, osx, win-x64)
-  MusicLibrary/           # Local audio files (*.mp3, gitignored) + JSON analyses (*.mp3.json)
+  Scripts/
+    separate_stems.py           # Pure NumPy + ONNX Runtime UVR MDX-Net (Kim_Vocal_2) separator
+  Models/stems/                 # Local ONNX model (Kim_Vocal_2.onnx, gitignored)
+  runtimes/                     # Native BASS libraries (linux-x64, linux-arm64, osx, win-x64)
+  MusicLibrary/                 # Local audio (*.mp3, gitignored) + JSON analyses (*.mp3.json) + Stems/ cache
+  RenderedTransitions/          # Offline rendered WAV transitions (gitignored)
 ```
 
 ---
@@ -460,16 +471,16 @@ You can then:
 
 Current limitations:
 
-- No full beat grid / downbeat detection – only BPM and coarse spectral groove matching.
-- Drum phases can still feel off, especially when both tracks have strong but different patterns.
-- Transitions are heuristic, not ML-learned; they’re designed to be understandable and tweakable.
+- **Phrase completeness:** While beats and 4-beat downbeats are phase-locked, heuristic exit points can occasionally leave a 4-line vocal hook 2 bars early (before the final rhyming payoff line).
+- **Quiet / beatless intros:** Tracks with sparse ambient intros can still cause brief energy dips unless overlapped with a DJ loop or cued closer to the first drum hit.
+- **Live stem playback:** ONNX 2-stem vocal muting is currently wired into offline WAV rendering (`TransitionRenderer.cs`); live playback (`TransitionService.cs`) uses the 3-band DJ EQ bass-swap and post-exit tempo glide.
 
 Planned / possible extensions:
 
-- **Vocal-clash avoidance & adaptive transition styles:** automatically switch to short Echo-Out / Filter-Drop cuts when BPM gaps are large or both tracks have active vocals in the overlap window.
-- **Offline transition WAV renderer + AI Audio Critic:** render each planned transition to a short 15–20s audio clip offline so a multimodal audio AI can listen, score, and suggest adjustments automatically.
-- **Proper beat-grid and downbeat detection** to align `StartOffsetB` precisely with musical “1”s.
-- **Bridge-track / crate suggestions** to fill BPM/genre gaps in a library.
+- **Full 8/16-bar phrase & 4-line hook completion** so chorus exits never cut off a sing-along payoff line.
+- **4/8-bar instrumental DJ looping** to build clean 16-bar runways on radio-edit pop/hip-hop tracks.
+- **Creative stem blending** (e.g., riding Track A's acapella vocal stem over Track B's incoming beat).
+- **Optional Multimodal AI DJ Planner (Gemini API)** to listen to candidate transition windows and choose optimal cue points, styles, and creative techniques directly from audio.
 
 ---
 
@@ -477,7 +488,7 @@ Planned / possible extensions:
 
 Requires **.NET 10 SDK**. Native BASS / BASS_FX / AAC libraries are bundled under `AIDJ/runtimes/` for Linux (`x64`, `arm64`), macOS, and Windows.
 
-1. Put your `.mp3` files in `AIDJ/MusicLibrary/` (`.mp3` files are `.gitignore`’d; only `.mp3.json` analyses and code live in Git).
+1. Put your `.mp3` files in `AIDJ/MusicLibrary/` (`.mp3`, `.wav`, `.onnx`, `.venv/`, `Stems/`, and `RenderedTransitions/` are `.gitignore`’d; only `.mp3.json` analyses and code live in Git).
 2. **Live playback mode:**
    ```bash
    dotnet run --project AIDJ
@@ -485,11 +496,34 @@ Requires **.NET 10 SDK**. Native BASS / BASS_FX / AAC libraries are bundled unde
    - Watch the live ANSI structure & lyric monitor (NOW/NEXT, active section, live & upcoming lyrics, 3-band spectral bars, and mix plan).
    - Press `J` to jump 10 seconds before the planned mix start.
    - Press `L` to log the current or just-finished transition to `transition_log.txt`.
-3. **Headless simulation / audit mode (`--simulate`):**
+3. **Headless simulation & Library Health audit (`--simulate`):**
    ```bash
    dotnet run --project AIDJ -- --simulate
    ```
-   - Analyzes any new tracks (including LRCLIB + Whisper.net offset calibration) and prints the full simulated DJ set order, detected sections, entry/exit candidates, BPM/key compatibility, and vocal-clash checks for every transition — without needing an audio output device.
+   - Analyzes any new tracks (Beat-Grid + LRCLIB + Whisper/ONNX sync), prints the full simulated DJ set, and outputs the **Library Health & Bridge-Track Advisor** (BPM/Key gap warnings and recommendations).
+4. **Offline WAV transition renderer (`--render-transitions`):**
+   ```bash
+   # Render all transitions in the simulated set to AIDJ/RenderedTransitions/*.wav
+   dotnet run --project AIDJ -- --render-transitions
+
+   # Render only specific transition numbers (fast iteration!)
+   dotnet run --project AIDJ -- --render-transitions --only=8,11,16
+   ```
+5. **Preprocess lyrics verification (`--sync-lyrics`):**
+   ```bash
+   dotnet run --project AIDJ -- --sync-lyrics
+   ```
+   - Verifies and re-syncs any unverified LRCLIB tracks against isolated ONNX vocal stems (`Kim_Vocal_2.onnx`) + Whisper fallback, updating their `.mp3.json` files.
+6. **Optional ONNX 2-Stem Setup (for vocal-stem muting & `--sync-lyrics`):**
+   ```bash
+   python3 -m venv .venv
+   .venv/bin/pip install onnxruntime numpy
+   mkdir -p AIDJ/Models/stems
+   curl -fL "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/Kim_Vocal_2.onnx" \
+     -o AIDJ/Models/stems/Kim_Vocal_2.onnx
+   ```
+7. **AI Audio Critic skill (`.agents/skills/dj-critic/SKILL.md`):**
+   - Open `AIDJ` in Antigravity and ask it to run `dj-critic` on rendered WAVs in `AIDJ/RenderedTransitions/` for a structured, brutally honest DJ audit.
 
 ---
 
