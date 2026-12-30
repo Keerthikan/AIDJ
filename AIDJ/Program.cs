@@ -19,6 +19,7 @@ namespace AIDJ
             bool simulate = args != null && args.Any(a => a.Equals("--simulate", StringComparison.OrdinalIgnoreCase));
             bool renderTransitions = args != null && args.Any(a => a.Equals("--render-transitions", StringComparison.OrdinalIgnoreCase));
             bool syncLyrics = args != null && args.Any(a => a.Equals("--sync-lyrics", StringComparison.OrdinalIgnoreCase));
+            bool useAiPlanner = args != null && args.Any(a => a.Equals("--ai-planner", StringComparison.OrdinalIgnoreCase));
             bool headless = simulate || renderTransitions || syncLyrics;
             var pathArgs = args?.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToArray() ?? Array.Empty<string>();
 
@@ -75,7 +76,7 @@ namespace AIDJ
                         ? Path.Combine(Path.GetDirectoryName(libraryPath) ?? Directory.GetCurrentDirectory(), "RenderedTransitions")
                         : null;
                     HashSet<int> onlySteps = ParseOnlySteps(args);
-                    RunSimulation(library, renderDir, onlySteps);
+                    RunSimulation(library, renderDir, onlySteps, useAiPlanner);
                     return;
                 }
 
@@ -162,8 +163,9 @@ namespace AIDJ
             return set.Count > 0 ? set : null;
         }
 
-        private static void RunSimulation(List<TrackData> library, string renderOutputDir = null, HashSet<int> onlySteps = null)
+        private static void RunSimulation(List<TrackData> library, string renderOutputDir = null, HashSet<int> onlySteps = null, bool useAiPlanner = false)
         {
+            var geminiPlanner = useAiPlanner ? new GeminiTransitionPlanner() : null;
             Console.WriteLine($"\n================ LIBRARY ANALYSIS ({library.Count} tracks) ================");
             foreach (var t in library.OrderBy(x => x.Bpm))
             {
@@ -227,7 +229,8 @@ namespace AIDJ
                     Intensity = 0.7f,
                     PreferredDurationSeconds = 8.0
                 };
-                var spec = transitionPlanner.Plan(tCtx);
+                bool shouldUseGemini = geminiPlanner != null && (onlySteps == null || onlySteps.Contains(step));
+                var spec = shouldUseGemini ? geminiPlanner.Plan(tCtx) : transitionPlanner.Plan(tCtx);
                 var dbg = HeuristicTransitionPlanner.LastDebug;
 
                 float effBpmDiff = TrackAnalysisService.CalculateEffectiveBpmDiff(current.Bpm, next.Bpm);

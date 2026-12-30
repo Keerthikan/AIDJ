@@ -13,9 +13,11 @@
 *.mp3
 *.wav
 *.onnx
+.env
 .venv/
 RenderedTransitions/
 Stems/
+GeminiPlans/
 .DS_Store
 .idea/
 
