@@ -23,7 +23,7 @@ namespace AIDJ.Core.Services
 
         public DjEngine(List<TrackData> library, TransitionService transitionService, ITransitionPlanner planner)
         {
-            _library = library ?? throw new ArgumentNullException(nameof(library));
+            _library = TrackSelector.BuildOptimalSetOrder(library ?? throw new ArgumentNullException(nameof(library)));
             _transitionService = transitionService ?? throw new ArgumentNullException(nameof(transitionService));
             _planner = planner ?? throw new ArgumentNullException(nameof(planner));
             _context = new DjContext();
@@ -52,8 +52,8 @@ namespace AIDJ.Core.Services
             if (_library.Count == 0)
                 return false;
 
-            CurrentTrack = _library.OrderBy(t => t.Bpm).First();
-            _library.Remove(CurrentTrack);
+            CurrentTrack = _library[0];
+            _library.RemoveAt(0);
 
             CurrentHandle = CreateTempoCapableStream(CurrentTrack.Path);
             if (CurrentHandle == 0)
@@ -77,7 +77,7 @@ namespace AIDJ.Core.Services
             }
 
             _context.TargetEnergy = CurrentTrack.Energy;
-            NextTrack = TrackSelector.ChooseNext(_library, CurrentTrack, _context);
+            NextTrack = _library[0];
 
             if (NextTrack != null)
             {

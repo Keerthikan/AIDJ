@@ -121,6 +121,20 @@ namespace AIDJ.Core.Services
                               TrackAnalysisService.IsHarmonicNeighbor(current.Key, next.Key);
             bool harmonicMerge = isHarmonic && effectiveBpmDiff <= 10.0f;
 
+            // Automatic Style Selection: if (A, B) is a textbook Breakdown->Drop club mashup pair
+            // (tight BPM <= 4, harmonic key, vocal hook on A, Breakdown->Drop arc on B, matching energy),
+            // automatically upgrade the set transition to a full MashupBlend!
+            bool hasVocalA = (current.Sections != null && current.Sections.Any(s => s.Type == TrackSectionType.Chorus || s.HasVocals))
+                             || (current.Lyrics != null && current.Lyrics.Count >= 10);
+            var breakdownB = next.Sections?.FirstOrDefault(s => s.Type == TrackSectionType.Breakdown && s.Start >= 15.0 && (s.End - s.Start) >= 6.0);
+            bool hasBreakdownDropB = breakdownB != null && next.Sections.Any(s =>
+                (s.Type == TrackSectionType.Drop || s.Type == TrackSectionType.Chorus) &&
+                s.Start >= breakdownB.End - 1.5 && s.Start <= breakdownB.End + 4.0);
+            if (isHarmonic && effectiveBpmDiff <= 4.0f && hasVocalA && hasBreakdownDropB && Math.Abs(current.Energy - next.Energy) <= 0.06f)
+            {
+                return PlanMashupBlend(current, next);
+            }
+
             // 1. Phrase-quantized base transition duration (in whole bars of B)
             double barLenB = next.Bpm > 30 ? (60.0 / next.Bpm) * 4.0 : 2.0;
             // True 8-bar (~15-16s) runway for tight harmonic blends (e.g. house/Afro-house); 4 bars for standard mixes
