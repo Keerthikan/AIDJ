@@ -74,6 +74,19 @@ namespace AIDJ
                     return;
                 }
 
+                // Evaluate Library Health upfront (filters orphan tracks & warns if pool isn't ready for smooth playback)
+                var health = LibraryHealthService.Evaluate(library);
+                if (!headless)
+                {
+                    LibraryHealthService.PrintSummary(health);
+                    if (!health.IsReadyForPlayback)
+                    {
+                        Console.WriteLine("\nLibrary health is too low for a smooth DJ set. Add compatible bridge tracks and try again.");
+                        return;
+                    }
+                    library = health.PlayableTracks;
+                }
+
                 if (headless)
                 {
                     if (dropSwapDemo)
@@ -356,8 +369,11 @@ namespace AIDJ
                 }
             }
 
+            var simHealth = LibraryHealthService.Evaluate(library);
+            LibraryHealthService.PrintSummary(simHealth);
+
             Console.WriteLine("\n================ SIMULATED DJ SET & TRANSITIONS (2-Opt Global Set Order) ================");
-            var setOrder = TrackSelector.BuildOptimalSetOrder(library);
+            var setOrder = simHealth.PlayableTracks.Count >= 2 ? simHealth.PlayableTracks : TrackSelector.BuildOptimalSetOrder(library);
             int step = 1;
             int totalTransitions = 0;
             int smoothTransitions = 0;
