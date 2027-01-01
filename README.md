@@ -26,7 +26,7 @@ When you add songs to your library, AIDJ runs a 4-stage pipeline so every transi
 ```mermaid
 flowchart LR
     A["1. Analyze Tracks\n(BPM, Beat-Grid, Key,\nLyrics, Sections)"] --> B["2. Choose Best Pair\n& Transition Plan\n(Non-Greedy Scorer)"]
-    B --> C["3. Separate Stems\n& Pre-Flight Guardrail\n(0-Token DSP Checks)"]
+    B --> C["3. Separate Stems\n& Pre-Flight Guardrail\n(Local DSP Checks)"]
     C --> D["4. Mix & Render\n(3-Band EQ, Loops,\nKey-Match, Limiter)"]
 ```
 
@@ -43,7 +43,7 @@ Instead of blindly picking the first exit or entry point, AIDJ evaluates **multi
 - **Energy continuity** (avoids sudden loudness cliffs or dead air)
 - **Auto-discovered Mashups:** Automatically scans the entire library to find the best `(Vocal A × Instrumental B)` mashup pairs.
 
-### 3. Neural Stems & 0-Token Pre-Flight Guardrails
+### 3. Neural Stems & Local Pre-Flight Guardrails
 Using a local CPU stem model (`Kim_Vocal_2.onnx`), AIDJ splits vocals from instrumentals on the fly — enabling real DJ moves:
 - **4-Bar Instrumental Loop Runways:** Automatically loops a click-free 2-bar instrumental slice of the incoming track underneath the outgoing track so the new beat locks in before vocals enter.
 - **Automatic Vocal-Level Balancing (RMS):** Measures vocal loudness vs. instrumental loudness so quiet and loud recordings sit naturally *inside* the mix.
