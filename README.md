@@ -19,7 +19,7 @@ https://github.com/user-attachments/assets/88ed802f-2760-45ad-891b-20af77cb4085
 
 ---
 
-## How It Works (In Plain English)
+## How It Works
 
 When you add songs to your library, AIDJ runs a 4-stage pipeline so every transition is musical instead of a blind crossfade:
 
