@@ -299,14 +299,49 @@ namespace AIDJ.Core.Services
                 exitAnchorA = startOffsetA + duration;
             }
 
-            // Check remaining vocal clash & compute phrase-safe Vocal Stem Mute point on Track A
+            // === PRE-FLIGHT DJ GUARDRAIL (0-token universal self-check on every transition) ===
+            // 1) Never chop Track A mid-lyric: if ExitAnchorA lands inside an active vocal line, push it cleanly past line end!
+            if (current.Lyrics != null && current.Lyrics.Count > 0)
+            {
+                var straddlingLineA = current.Lyrics.FirstOrDefault(l =>
+                    l.Start < exitAnchorA - 0.15 && l.End > exitAnchorA + 0.15 && (l.End - l.Start) <= 8.0);
+                if (straddlingLineA != null && straddlingLineA.End + 0.20 < current.Duration.TotalSeconds - 1.0)
+                {
+                    double shift = (straddlingLineA.End + 0.15) - exitAnchorA;
+                    exitAnchorA += shift;
+                    startOffsetA = Math.Max(0.0, startOffsetA + shift);
+                    exitReasonA += " [Guardrail: finished vocal line]";
+                }
+            }
+
+            // 2) Check remaining vocal clash: if both tracks' vocals overlap > 0.5s, auto-insert a 4-bar instrumental loop runway on B!
             double vocalOverlap = ComputeVocalClashSeconds(current.Lyrics, startOffsetA, startOffsetA + duration, next.Lyrics, startOffsetB, startOffsetB + duration);
+            if (vocalOverlap > 0.5 && loopRepeatsB == 0 && style != "VocalImmediateCut" && next.Bpm > 30)
+            {
+                loopLengthB = barLenB * 2.0;
+                loopRepeatsB = 2; // 4-bar click-free instrumental runway before Track B's vocal enters
+                loopReleaseRelT = (loopLengthB * loopRepeatsB) / Math.Max(0.5, bpmRatio);
+                double barLenA = current.Bpm > 30 ? (60.0 / current.Bpm) * 4.0 : 2.0;
+                double postLoopDur = Math.Clamp(barLenA * 2.0, 3.0, 5.0);
+                duration = loopReleaseRelT + postLoopDur;
+                startOffsetA = Math.Max(0.0, exitAnchorA - loopReleaseRelT);
+                exitAnchorA = startOffsetA + duration;
+                entryReasonB += " [Guardrail: 4-bar inst runway]";
+            }
+
+            // 3) Large BPM-gap protection: never chipmunk-stretch across > 12 BPM gaps; use clean EchoOut instead!
+            if (effectiveBpmDiff > 12.0f && !isBeatmatched)
+            {
+                lockedTempoB = 100f;
+                useEchoOutA = true;
+            }
+
             bool tightVocalHandoff = vocalOverlap > 1.5 && style != "VocalImmediateCut";
 
             double aVocalSecs = ComputeActiveVocalSeconds(current.Lyrics, startOffsetA, startOffsetA + duration);
-            bool useVocalStemMuteA = style != "VocalImmediateCut" && aVocalSecs > 0.5;
+            bool useVocalStemMuteA = style != "VocalImmediateCut" && (aVocalSecs > 0.5 || loopRepeatsB > 0);
             double vocalMuteAtT = loopRepeatsB > 0
-                ? Math.Clamp(loopReleaseRelT - 0.15, 0.5, duration - 0.8)
+                ? Math.Clamp(loopReleaseRelT - 0.25, 0.5, duration - 0.8)
                 : ComputeVocalMuteOffset(current.Lyrics, startOffsetA, next.Lyrics, startOffsetB, duration);
 
             double entryPos = next.Duration.TotalSeconds > 0
