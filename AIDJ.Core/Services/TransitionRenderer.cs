@@ -285,23 +285,15 @@ namespace AIDJ.Core.Services
                         volA = pt.VolumeA;
                         if (stemsA.IsAvailable && spec.UseVocalStemMuteA)
                         {
-                            if (spec.Style == "MashupBlend" && spec.DropAnchorB > spec.StartOffsetB + 1.0)
+                            if (spec.Style == "MashupBlend")
                             {
-                                // Phrase-quantized Breakdown->Drop Mashup: trust phrase envelope, then enforce auto-detected Track B vocal clearance
+                                // Clean 1:1 rendering: trust the data-driven planner's exact vocal envelope (no renderer overrides!)
                                 vocalVolA = pt.VocalVolA;
-                                if (autoVocalMuteRelT.HasValue)
-                                {
-                                    const double autoFadeA = 0.30;
-                                    if (relT >= autoVocalMuteRelT.Value + autoFadeA)
-                                        vocalVolA = 0.0f;
-                                    else if (relT > autoVocalMuteRelT.Value)
-                                        vocalVolA *= (float)Math.Cos(((relT - autoVocalMuteRelT.Value) / autoFadeA) * Math.PI * 0.5);
-                                }
                             }
                             else
                             {
                                 // Respect pt.VocalVolA AND snap final vocal exit to an audio-verified quiet vocal pause
-                                vocalVolA = spec.Style == "MashupBlend" ? pt.VocalVolA : 1.0f;
+                                vocalVolA = 1.0f;
                                 const double muteFade = 0.45;
                                 if (relT >= audioSnappedMuteRelT + muteFade)
                                     vocalVolA = 0.0f;
@@ -316,20 +308,7 @@ namespace AIDJ.Core.Services
                         if (spec.Style == "MashupBlend")
                             vocalVolA *= mashupVocalBalanceGain;
                         volB = pt.VolumeB;
-                        if (autoVocalUnmuteBRelT.HasValue)
-                        {
-                            const double autoFadeB = 0.20;
-                            if (relT >= autoVocalUnmuteBRelT.Value + autoFadeB)
-                                vocalVolB = 1.0f;
-                            else if (relT > autoVocalUnmuteBRelT.Value)
-                                vocalVolB = (float)Math.Sin(((relT - autoVocalUnmuteBRelT.Value) / autoFadeB) * Math.PI * 0.5);
-                            else
-                                vocalVolB = 0.0f;
-                        }
-                        else
-                        {
-                            vocalVolB = pt.VocalVolB;
-                        }
+                        vocalVolB = pt.VocalVolB;
                     }
                     else if (inLeadOut)
                     {

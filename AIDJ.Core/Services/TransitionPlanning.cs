@@ -1029,22 +1029,10 @@ namespace AIDJ.Core.Services
             if (startOffsetA + duration > current.Duration.TotalSeconds - 2.0)
                 duration = Math.Max(10.0, current.Duration.TotalSeconds - startOffsetA - 2.0);
 
-            // End Track A's vocal cleanly before the final beat so it clears 100% before Track B's vocal enters
-            double vocalMuteA = hasBreakdownPayoff
-                ? Math.Max(duration * 0.85, duration - 0.85)
-                : duration - Math.Clamp(barLenA * 1.0, 1.5, 2.5);
-            if (!hasBreakdownPayoff)
-            {
-                var lastLineA = current.Lyrics?
-                    .Where(l => l.End > startOffsetA + duration * 0.70 && l.End <= startOffsetA + duration - 0.5)
-                    .OrderByDescending(l => l.End)
-                    .FirstOrDefault();
-                if (lastLineA != null)
-                    vocalMuteA = Math.Clamp((lastLineA.End - startOffsetA) + 0.08, duration * 0.65, duration - 0.8);
-            }
-
-            // Keep Track B's own vocal muted across the entire mashup until Track A's vocal has 100% cleared (zero overlap!)
-            double vocalUnmuteB = Math.Min(duration - 0.20, vocalMuteA + 0.35);
+            // Data-driven vocal handoff: evaluate every bar/half-bar boundary in the final 2 bars using known
+            // beat-grid + lyric timing of Track A and Track B (no hardcoded magic offsets!).
+            double vocalMuteA = ChooseDataDrivenVocalHandoff(current, next, startOffsetA, startOffsetB, duration, barLenA, bpmRatio);
+            double vocalUnmuteB = Math.Min(duration - 0.15, vocalMuteA + 0.25);
 
             var spec = new TransitionSpec
             {
@@ -1383,6 +1371,62 @@ namespace AIDJ.Core.Services
 
             float windowBass = windowFrames.Average(f => f[0]);
             return windowBass < overallBass * 0.42f;
+        }
+
+        /// <summary>
+        /// Data-driven vocal handoff selector: evaluates candidate bar/half-bar boundaries in the closing 2 bars
+        /// against Track A and Track B's known lyric/phrase boundaries to pick the exact beat with zero overlap
+        /// and zero mid-line chops.
+        /// </summary>
+        private static double ChooseDataDrivenVocalHandoff(
+            TrackData current, TrackData next, double startOffsetA, double startOffsetB,
+            double duration, double barLenA, float bpmRatio)
+        {
+            double step = Math.Max(0.4, barLenA * 0.5); // half-bar grid
+            double minT = Math.Max(duration * 0.65, duration - barLenA * 2.0);
+            double maxT = Math.Max(minT + 0.2, duration - 0.35);
+
+            double bestT = Math.Max(minT, duration - barLenA * 0.5);
+            double bestScore = double.NegativeInfinity;
+
+            for (double candT = minT; candT <= maxT + 0.01; candT += step)
+            {
+                double absA = startOffsetA + candT;
+                double absB = startOffsetB + candT * Math.Max(0.5, bpmRatio);
+                double score = 0.0;
+
+                // Prefer completing a lyric line on A right before candT, heavily penalize straddling a line on A
+                if (current.Lyrics != null && current.Lyrics.Count > 0)
+                {
+                    bool straddlingA = current.Lyrics.Any(l => l.Start < absA - 0.10 && l.End > absA + 0.10);
+                    if (straddlingA) score -= 1.0;
+
+                    bool finishedCleanlyA = current.Lyrics.Any(l => l.End >= absA - 1.0 && l.End <= absA + 0.05);
+                    if (finishedCleanlyA) score += 0.8;
+
+                    // Penalize if a NEW vocal line on A starts right before candT (prevents 1-word bleed like "Sex in the—")
+                    bool newLineJustStartedA = current.Lyrics.Any(l => l.Start >= absA - 0.60 && l.Start <= absA);
+                    if (newLineJustStartedA) score -= 0.9;
+                }
+
+                // Penalize if Track B's vocal is already active at candT
+                if (next.Lyrics != null && next.Lyrics.Count > 0)
+                {
+                    bool activeB = next.Lyrics.Any(l => l.Start <= absB + 0.15 && l.End >= absB);
+                    if (activeB) score -= 0.8;
+                }
+
+                // Gentle preference for letting Track A ride closer to the full phrase when scores tie
+                score += (candT / Math.Max(1.0, duration)) * 0.25;
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestT = candT;
+                }
+            }
+
+            return bestT;
         }
 
         private static (MixCandidatePoint ExitA, MixCandidatePoint EntryB, double Score) SelectBestCandidatePair(
