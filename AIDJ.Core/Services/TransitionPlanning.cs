@@ -1409,11 +1409,20 @@ namespace AIDJ.Core.Services
                     if (newLineJustStartedA) score -= 0.9;
                 }
 
-                // Penalize if Track B's vocal is already active at candT
+                // Penalize if Track B's vocal is already active at candT (from lyrics OR audio-detected Drop/Chorus hook!)
                 if (next.Lyrics != null && next.Lyrics.Count > 0)
                 {
                     bool activeB = next.Lyrics.Any(l => l.Start <= absB + 0.15 && l.End >= absB);
                     if (activeB) score -= 0.8;
+                }
+                if (next.Sections != null && next.Sections.Count > 0)
+                {
+                    // If Track B enters a new Drop/Chorus hook during the closing window, clear Track A's vocal BEFORE it hits!
+                    bool insideNewDropOrChorusB = next.Sections.Any(s =>
+                        (s.Type == TrackSectionType.Drop || s.Type == TrackSectionType.Chorus) &&
+                        s.Start > startOffsetB + 2.0 &&
+                        absB >= s.Start - 0.15);
+                    if (insideNewDropOrChorusB) score -= 1.2;
                 }
 
                 // Gentle preference for letting Track A ride closer to the full phrase when scores tie
