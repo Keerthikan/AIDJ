@@ -119,15 +119,14 @@ namespace AIDJ.Core.Services
             int mixBars = (harmonicMerge && effectiveBpmDiff <= 6.0f) ? 8 : (harmonicMerge ? 6 : 4);
             double duration = Math.Clamp(mixBars * barLenB, 4.5, 16.5);
 
-            // 2. Choose structural Exit Anchor on Track A and refine it against lyric boundaries
-            var chosenExit = ChooseStructuralExit(current);
-            double exitAnchorA = RefineExitAnchorA(chosenExit.Time, current.Lyrics);
-            string exitReasonA = chosenExit.Reason;
+            // 2 & 3. Non-Greedy Candidate Pair Scorer: evaluate ALL (ExitA, EntryB) combinations across
+            // Track A's structural exits and Track B's structural entries (Intro, Drop, Chorus, Verse Beat 1)
+            // using a unified 0-token DJ objective function (phrase quality + vocal clash + energy continuity).
+            var bestPair = SelectBestCandidatePair(current, next, duration);
+            double exitAnchorA = RefineExitAnchorA(bestPair.ExitA.Time, current.Lyrics);
+            string exitReasonA = $"{bestPair.ExitA.Reason} [Score={bestPair.Score:F2}]";
 
-            // 3. Choose best Entry Anchor ANYWHERE in Track B (0%..72% — not restricted to 0:00/Intro!)
-            // matching Track A's outgoing energy & bass density so there is zero energy cliff!
-            var dropCandidateB = next.EntryCandidates?.FirstOrDefault() ??
-                                 new MixCandidatePoint { Time = next.MixInPoint, Reason = "MixInPoint", Score = 0.8f };
+            var dropCandidateB = bestPair.EntryB;
             double dropAnchorB = dropCandidateB.Time;
             double firstLyricB = GetFirstLyricStart(next.Lyrics);
 
@@ -150,13 +149,10 @@ namespace AIDJ.Core.Services
             }
             else if (effectiveBpmDiff <= 10.0f)
             {
-                // Full-Track Beat-Cue + 2-Bar Instrumental Loop Runway:
-                // Scan ALL sections/downbeats across 0%..72% of Track B to find the exact musical pocket
-                // whose bass density and energy match Track A's outgoing section (eliminates dead-air intros and energy cliffs!).
-                var bestPocket = FindBestFullTrackEntryB(current, next, exitAnchorA, duration);
-                startOffsetB = bestPocket.Time;
-                dropAnchorB = bestPocket.Time;
-                entryReasonB = bestPocket.Reason;
+                // Use the globally highest-scoring Entry B from the candidate scorer + 2-bar instrumental loop runway!
+                startOffsetB = dropCandidateB.Time;
+                dropAnchorB = dropCandidateB.Time;
+                entryReasonB = $"{dropCandidateB.Reason} (2-bar Inst Loop x2)";
 
                 // Loop a clean 2-bar instrumental slice of Track B 2x (= 4 bars) underneath Track A's closing bars
                 // until beat, drums & energy are 100% locked — then release cleanly into full Track B!
@@ -1387,6 +1383,100 @@ namespace AIDJ.Core.Services
 
             float windowBass = windowFrames.Average(f => f[0]);
             return windowBass < overallBass * 0.42f;
+        }
+
+        private static (MixCandidatePoint ExitA, MixCandidatePoint EntryB, double Score) SelectBestCandidatePair(
+            TrackData current, TrackData next, double duration)
+        {
+            // Gather top structural Exit candidates on Track A
+            var exitsA = new List<MixCandidatePoint>();
+            if (current.ExitCandidates != null)
+                exitsA.AddRange(current.ExitCandidates.Take(5));
+            if (exitsA.Count == 0)
+                exitsA.Add(ChooseStructuralExit(current));
+
+            // Gather top structural Entry candidates on Track B (Intro, Drop, Chorus, Verse Beat 1 — nothing hard-banned!)
+            var entriesB = new List<MixCandidatePoint>();
+            entriesB.Add(new MixCandidatePoint { Time = 0.0, Reason = "Clean Intro @0.0s", Score = 0.90f });
+            if (next.EntryCandidates != null)
+                entriesB.AddRange(next.EntryCandidates.Take(4));
+            if (next.Sections != null)
+            {
+                foreach (var sec in next.Sections
+                    .Where(s => s.Start >= 0 && s.Start <= next.Duration.TotalSeconds * 0.65)
+                    .Where(s => s.Type == TrackSectionType.Drop || s.Type == TrackSectionType.Chorus || s.Type == TrackSectionType.Verse)
+                    .Take(5))
+                {
+                    if (!entriesB.Any(e => Math.Abs(e.Time - sec.Start) < 2.0))
+                    {
+                        float baseScore = (sec.Type == TrackSectionType.Drop || sec.Type == TrackSectionType.Chorus) ? 0.95f : 0.72f;
+                        entriesB.Add(new MixCandidatePoint { Time = sec.Start, Reason = $"{sec.Type} Beat 1 @{sec.Start:F1}s", Score = baseScore });
+                    }
+                }
+            }
+
+            MixCandidatePoint bestExit = exitsA[0];
+            MixCandidatePoint bestEntry = entriesB[0];
+            double bestScore = double.NegativeInfinity;
+
+            foreach (var ex in exitsA)
+            {
+                double startA = Math.Max(0.0, ex.Time - duration);
+                bool midLyricA = current.Lyrics != null && current.Lyrics.Any(l =>
+                    l.Start < ex.Time - 0.15 && l.End > ex.Time + 0.15 && (l.End - l.Start) <= 8.0);
+                double energyA = ComputeWindowAverageEnergy(current, startA, ex.Time);
+
+                foreach (var en in entriesB)
+                {
+                    double startB = en.Time;
+                    double endB = Math.Min(next.Duration.TotalSeconds, startB + duration);
+                    if (endB - startB < 4.0) continue;
+
+                    // 1) Structural quality of Exit A + Entry B
+                    double score = ex.Score * 0.30 + en.Score * 0.35;
+                    if (midLyricA) score -= 0.40;
+
+                    // Soft penalty if Entry B lands mid-lyric (not at a clean phrase/section boundary)
+                    bool midLyricB = next.Lyrics != null && next.Lyrics.Any(l =>
+                        l.Start < startB - 0.15 && l.End > startB + 0.15);
+                    if (midLyricB) score -= 0.35;
+
+                    // 2) Vocal clash penalty across the overlap window
+                    double clashSec = ComputeVocalClashSeconds(current.Lyrics, startA, ex.Time, next.Lyrics, startB, endB);
+                    if (clashSec < 0.3) score += 0.30;
+                    else score -= Math.Min(0.55, clashSec * 0.12);
+
+                    // 3) Energy continuity (avoid sudden energy cliffs)
+                    double energyB = ComputeWindowAverageEnergy(next, startB, endB);
+                    double energyDiff = Math.Abs(energyA - energyB);
+                    score += Math.Max(0.0, 0.25 - energyDiff * 1.5);
+
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        bestExit = ex;
+                        bestEntry = en;
+                    }
+                }
+            }
+
+            return (bestExit, bestEntry, bestScore);
+        }
+
+        private static double ComputeWindowAverageEnergy(TrackData track, double startSec, double endSec)
+        {
+            if (track?.SpectralMap == null || track.SpectralMap.Count == 0) return track?.Energy ?? 0.1;
+            double sum = 0;
+            int count = 0;
+            foreach (var f in track.SpectralMap)
+            {
+                if (f.Length >= 4 && f[3] >= startSec && f[3] <= endSec)
+                {
+                    sum += (f[0] + f[1] + f[2]) / 3.0;
+                    count++;
+                }
+            }
+            return count > 0 ? sum / count : track.Energy;
         }
 
         private static MixCandidatePoint ChooseStructuralExit(TrackData current)
