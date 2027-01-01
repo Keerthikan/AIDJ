@@ -10,7 +10,9 @@ Drop a folder of `.mp3` or `.m4a` files into `AIDJ/MusicLibrary/`, hit run, and 
 
 Rendered automatically with `dotnet run --project AIDJ -- --mashup-demo`:
 
-- **[mashup_02_Its_That_Time_x_Memories.mp3](examples/mashup_02_Its_That_Time_x_Memories.mp3)** *(click **View raw** on GitHub to stream or download)*
+https://github.com/user-attachments/assets/88ed802f-2760-45ad-891b-20af77cb4085
+
+- **Download MP3:** [mashup_02_Its_That_Time_x_Memories.mp3](examples/mashup_02_Its_That_Time_x_Memories.mp3)
   - **Tracks:** *It's That Time (FISHER Remix)* (Vocal, `130 BPM`, `7A`) × *Kid Cudi feat. David Guetta – Memories* (Instrumental, `130 BPM`, pitch-matched `4A → 7A`)
   - **What AIDJ did:** Separated vocals & instrumentals locally with neural stems (`Kim_Vocal_2.onnx`), matched keys (`-3st`), kept the vocal continuous across a 4-bar piano breakdown into an 8-bar Beat-1 drop, carved a `-4 dB @ 2 kHz` vocal pocket, and handed off cleanly to *Memories*' own vocal.
   - **AI Audio Critic (`dj-critic`) Score:** **8.5 / 10** *(pro club-edit quality — zero vocal overlap, glued vocal pocket)*
