@@ -80,6 +80,16 @@ namespace AIDJ.Core.Services
                 cueSampleBuf = LoadCueSampleBuffer(trackB.Path, firstCue.CueOffsetBSeconds, maxHold, firstCue.UseVocalStemOnly, cueTempoDelta);
             }
 
+            // Pre-synthesize local C# DSP DJ FX buffers when requested (Vinyl Brake, CDJ Beat-Roll, Baby Scratch)
+            float[] fxBufferA = null;
+            float[] fxBufferB = null;
+            if (spec.UseVinylBrakeA)
+                fxBufferA = SynthesizeVinylBrake(trackA.Path, spec.StartOffsetA, transDur);
+            else if (spec.UseBeatRollA)
+                fxBufferA = SynthesizeBeatRoll(trackA.Path, spec.StartOffsetA, transDur, spec.FxBarLengthSeconds > 0.5 ? spec.FxBarLengthSeconds : 2.0);
+            if (spec.UseBabyScratchB)
+                fxBufferB = SynthesizeBabyScratch(trackB.Path, spec.StartOffsetB, transDur);
+
             // Measure active-body loudness (RMS/dBFS) of Track A & Track B to compute bounded Auto-Gain trim (±6 dB max)
             // so Track A and Track B sit at matching perceived club loudness with zero energy cliff!
             float gainTrimA = ComputeAutoGainTrim(trackA.Path, targetRms: 0.19f);
@@ -333,7 +343,7 @@ namespace AIDJ.Core.Services
                     }
 
                     bool inLoopPhaseB = inTransition && loopInstBufB != null && (t - actualLeadIn) < loopTotalDurationSec;
-                    bool holdBForDropSwap = spec.Style == "DropSwap" && inTransition && volB <= 0.001f;
+                    bool holdBForDropSwap = (spec.Style == "DropSwap" || fxBufferA != null || fxBufferB != null) && inTransition && volB <= 0.001f;
 
                     float[] bufA = (inLeadIn || inTransition)
                         ? ReadResampledStereoChunk(srcA, infoA, chunkFrames)
@@ -419,7 +429,23 @@ namespace AIDJ.Core.Services
                             dryVocA = dryVocA * 0.92f + wet * 0.18f;
                         }
                         float mixA = ((sampleA * volA) + dryVocA) * gainTrimA;
+                        if (inTransition && fxBufferA != null)
+                        {
+                            int frameInChunk = i / Channels;
+                            int ch = i % Channels;
+                            int fxIdx = ((int)((t - actualLeadIn) * SampleRate) + frameInChunk) * Channels + ch;
+                            if (fxIdx >= 0 && fxIdx < fxBufferA.Length)
+                                mixA = fxBufferA[fxIdx] * gainTrimA;
+                        }
                         float mixB = ((sampleB * volB) + (sampleBVoc * volB * vocalVolB)) * gainTrimB;
+                        if (inTransition && fxBufferB != null)
+                        {
+                            int frameInChunk = i / Channels;
+                            int ch = i % Channels;
+                            int fxIdx = ((int)((t - actualLeadIn) * SampleRate) + frameInChunk) * Channels + ch;
+                            if (fxIdx >= 0 && fxIdx < fxBufferB.Length)
+                                mixB += fxBufferB[fxIdx] * 0.90f * gainTrimB;
+                        }
                         float s = SoftLimitMaster(mixA + mixB + cueMix);
 
                         short pcm16 = (short)(s * 32767f);
@@ -873,6 +899,126 @@ namespace AIDJ.Core.Services
             {
                 Bass.StreamFree(h);
             }
+        }
+
+        private static float[] LoadRawStereoBuffer(string path, double startSec, double durationSec)
+        {
+            int h = Bass.CreateStream(path, 0, 0, BassFlags.Decode | BassFlags.Float);
+            if (h == 0) return null;
+            try
+            {
+                Bass.ChannelGetInfo(h, out var info);
+                if (startSec > 0)
+                    Bass.ChannelSetPosition(h, Bass.ChannelSeconds2Bytes(h, startSec));
+                int totalFrames = Math.Max(1, (int)(durationSec * SampleRate));
+                var output = new float[totalFrames * Channels];
+                int chunkFrames = 4096;
+                int offsetFrames = 0;
+                while (offsetFrames < totalFrames)
+                {
+                    int want = Math.Min(chunkFrames, totalFrames - offsetFrames);
+                    var chunk = ReadResampledStereoChunk(h, info, want);
+                    Array.Copy(chunk, 0, output, offsetFrames * Channels, Math.Min(chunk.Length, (totalFrames - offsetFrames) * Channels));
+                    offsetFrames += want;
+                }
+                return output;
+            }
+            finally
+            {
+                Bass.StreamFree(h);
+            }
+        }
+
+        private static float SampleLinear(float[] stereoBuf, double framePos, int ch)
+        {
+            int totalFrames = stereoBuf.Length / Channels;
+            if (totalFrames <= 1) return 0f;
+            framePos = Math.Clamp(framePos, 0.0, totalFrames - 1.001);
+            int i0 = (int)framePos;
+            int i1 = Math.Min(totalFrames - 1, i0 + 1);
+            float frac = (float)(framePos - i0);
+            return stereoBuf[i0 * Channels + ch] * (1f - frac) + stereoBuf[i1 * Channels + ch] * frac;
+        }
+
+        /// <summary>
+        /// Synthesizes an authentic Technics-style Turntable Vinyl Brake (quadratic spin-down to stop).
+        /// </summary>
+        private static float[] SynthesizeVinylBrake(string trackPath, double startSec, double durationSec)
+        {
+            var src = LoadRawStereoBuffer(trackPath, startSec, durationSec + 0.5);
+            if (src == null) return null;
+            int outFrames = Math.Max(1, (int)(durationSec * SampleRate));
+            var outBuf = new float[outFrames * Channels];
+            double readPos = 0.0;
+            for (int f = 0; f < outFrames; f++)
+            {
+                double p = (double)f / outFrames;
+                double speed = Math.Pow(Math.Max(0.0, 1.0 - p), 1.75);
+                float env = p > 0.85 ? (float)((1.0 - p) / 0.15) : 1.0f;
+                outBuf[f * 2] = SampleLinear(src, readPos, 0) * env;
+                outBuf[f * 2 + 1] = SampleLinear(src, readPos, 1) * env;
+                readPos += speed;
+            }
+            return outBuf;
+        }
+
+        /// <summary>
+        /// Synthesizes a CDJ Loop-Halving / Beat-Roll buildup: 1/2 bar x2 -> 1/4 bar x2 -> 1/8 bar x4 -> Drop!
+        /// </summary>
+        private static float[] SynthesizeBeatRoll(string trackPath, double startSec, double durationSec, double barLenSec)
+        {
+            var src = LoadRawStereoBuffer(trackPath, startSec, barLenSec + 0.2);
+            if (src == null) return null;
+            int outFrames = Math.Max(1, (int)(durationSec * SampleRate));
+            var outBuf = new float[outFrames * Channels];
+            int barFrames = Math.Max(256, (int)(barLenSec * SampleRate));
+            int halfBar = barFrames / 2;
+            int quarterBar = barFrames / 4;
+            int eighthBar = Math.Max(128, barFrames / 8);
+            int fadeFrames = Math.Min(220, eighthBar / 4); // ~5ms click-free micro-fade
+
+            for (int f = 0; f < outFrames; f++)
+            {
+                double p = (double)f / outFrames;
+                int sliceLen = p < 0.50 ? halfBar : (p < 0.75 ? quarterBar : eighthBar);
+                int localF = f % sliceLen;
+                float env = 1.0f;
+                if (localF < fadeFrames) env = (float)localF / fadeFrames;
+                else if (localF > sliceLen - fadeFrames) env = (float)(sliceLen - localF) / fadeFrames;
+                // Gentle energy lift towards the drop
+                float lift = 0.92f + 0.08f * (float)p;
+                outBuf[f * 2] = SampleLinear(src, localF, 0) * env * lift;
+                outBuf[f * 2 + 1] = SampleLinear(src, localF, 1) * env * lift;
+            }
+            return outBuf;
+        }
+
+        /// <summary>
+        /// Synthesizes a rhythmic 1-bar Vinyl Baby Scratch (forward/reverse platter motion) on Track B's Beat 1.
+        /// </summary>
+        private static float[] SynthesizeBabyScratch(string trackPath, double cueSec, double durationSec)
+        {
+            double sampleDur = Math.Clamp(durationSec * 0.45, 0.4, 1.0);
+            var src = LoadRawStereoBuffer(trackPath, cueSec, sampleDur);
+            if (src == null) return null;
+            int srcFrames = src.Length / Channels;
+            int outFrames = Math.Max(1, (int)(durationSec * SampleRate));
+            var outBuf = new float[outFrames * Channels];
+
+            // 4 rhythmic half-beat scratch strokes (fwd-back-fwd-back) accelerating slightly into the release
+            double maxTravel = srcFrames * 0.55;
+            for (int f = 0; f < outFrames; f++)
+            {
+                double p = (double)f / outFrames;
+                // 2 full sine cycles across the bar = 4 strokes (fwd, rev, fwd, rev)
+                double phase = p * 2.0 * Math.PI * 2.0;
+                double pos = (0.5 - 0.5 * Math.Cos(phase)) * maxTravel;
+                // Subtle fader gate (chirp-like) at reversal points
+                float fader = (float)Math.Clamp(Math.Abs(Math.Sin(phase)) * 1.4, 0.25, 1.0);
+                outBuf[f * 2] = SampleLinear(src, pos, 0) * fader;
+                outBuf[f * 2 + 1] = SampleLinear(src, pos, 1) * fader;
+            }
+            return outBuf;
         }
 
         private static void WriteWavFile(string path, byte[] pcmData, int sampleRate, int channels, int bitsPerSample)

@@ -44,6 +44,14 @@ namespace AIDJ.Core.Services
         /// <summary>Optional relative window [Start..End] where Track A's vocal ducks out cleanly during Track B's breakdown before returning on Track B's drop.</summary>
         public double VocalDuckStartSeconds { get; set; } = -1.0;
         public double VocalDuckEndSeconds { get; set; } = -1.0;
+        /// <summary>Turntable Vinyl Brake / spin-down on Track A's final 2 beats (ideal for large BPM jumps).</summary>
+        public bool UseVinylBrakeA { get; set; }
+        /// <summary>CDJ Loop-Halving / Beat-Roll (1 bar -> 1/2 -> 1/4 -> 1/8) buildup on Track A into Track B's drop.</summary>
+        public bool UseBeatRollA { get; set; }
+        /// <summary>Rhythmic 1-bar Baby Scratch (forward/reverse resampling) on Track B's Beat 1 before dropping in.</summary>
+        public bool UseBabyScratchB { get; set; }
+        /// <summary>Bar length in seconds used for FX quantization (Beat-Roll / Vinyl Brake / Baby Scratch).</summary>
+        public double FxBarLengthSeconds { get; set; }
         public List<CueTrigger> CueTriggersB { get; set; } = new();
         public List<TransitionPoint> Points { get; set; } = new();
     }
@@ -1436,6 +1444,79 @@ namespace AIDJ.Core.Services
             }
 
             return bestT;
+        }
+
+        /// <summary>
+        /// Scenario-driven DJ FX planner: automatically chooses between VinylBrakeDrop (large BPM jump),
+        /// BabyScratchDrop (Hip-Hop / R&B < 112 BPM), and BeatRollDrop (high-energy Club/House >= 115 BPM)
+        /// using general musical heuristics.
+        /// </summary>
+        public static TransitionSpec PlanDjFxTransition(TrackData current, TrackData next, string forcedMode = null)
+        {
+            float effBpmDiff = TrackAnalysisService.CalculateEffectiveBpmDiff(current.Bpm, next.Bpm);
+            string mode = forcedMode;
+            if (string.IsNullOrEmpty(mode))
+            {
+                if (effBpmDiff > 12.0f) mode = "VinylBrakeDrop";
+                else if (next.Bpm < 112.0f) mode = "BabyScratchDrop";
+                else mode = "BeatRollDrop";
+            }
+
+            double barLenA = current.Bpm > 30 ? (60.0 / current.Bpm) * 4.0 : 2.0;
+            double barLenB = next.Bpm > 30 ? (60.0 / next.Bpm) * 4.0 : 2.0;
+
+            var bestPair = SelectBestCandidatePair(current, next, barLenA * 2.0);
+            double exitAnchorA = RefineExitAnchorA(bestPair.ExitA.Time, current.Lyrics);
+            double startOffsetB = SnapToBeatGrid(bestPair.EntryB.Time, next.FirstBeatSeconds, next.FirstDownbeatSeconds, next.Bpm, preferDownbeat: true);
+
+            double duration = mode == "BeatRollDrop"
+                ? Math.Clamp(barLenA * 2.0, 3.0, 4.5)   // 2-bar loop-halving buildup -> Drop B
+                : mode == "BabyScratchDrop"
+                    ? Math.Clamp(barLenA * 1.0, 1.8, 3.2) // 1-bar rhythmic baby scratch -> Drop B
+                    : Math.Clamp(barLenA * 0.5, 0.8, 1.4); // 2-beat turntable brake -> Drop B
+
+            double startOffsetA = SnapToBeatGrid(Math.Max(0.0, exitAnchorA - duration), current.FirstBeatSeconds, current.FirstDownbeatSeconds, current.Bpm, preferDownbeat: true);
+            exitAnchorA = startOffsetA + duration;
+
+            var spec = new TransitionSpec
+            {
+                DurationSeconds = duration,
+                StartOffsetA = startOffsetA,
+                ExitAnchorA = exitAnchorA,
+                ExitReasonA = $"{bestPair.ExitA.Reason} [{mode}]",
+                StartOffsetB = startOffsetB,
+                DropAnchorB = startOffsetB,
+                EntryReasonB = $"{bestPair.EntryB.Reason} [{mode}]",
+                Style = mode,
+                UseVinylBrakeA = mode == "VinylBrakeDrop",
+                UseBeatRollA = mode == "BeatRollDrop",
+                UseBabyScratchB = mode == "BabyScratchDrop",
+                FxBarLengthSeconds = barLenA
+            };
+
+            int steps = Math.Max(20, (int)(duration * 25));
+            for (int i = 0; i <= steps; i++)
+            {
+                double t = i * (duration / steps);
+                bool atDrop = t >= duration - 0.04;
+                spec.Points.Add(new TransitionPoint
+                {
+                    TimeSeconds = t,
+                    VolumeA = atDrop ? 0.0f : 1.0f,
+                    VolumeB = atDrop ? 1.0f : 0.0f,
+                    FilterCutoffA = mode == "BeatRollDrop" ? (float)(30.0 + (t / duration) * 600.0) : 30f,
+                    FilterCutoffB = 18000f,
+                    LowGainDbA = mode == "BeatRollDrop" ? (float)(-12.0 * (t / duration)) : 0f,
+                    MidGainDbA = 0f,
+                    LowGainDbB = 0f,
+                    MidGainDbB = 0f,
+                    VocalVolA = atDrop ? 0.0f : 1.0f,
+                    VocalVolB = atDrop ? 1.0f : 0.0f,
+                    TempoPercentB = 100f
+                });
+            }
+
+            return spec;
         }
 
         private static (MixCandidatePoint ExitA, MixCandidatePoint EntryB, double Score) SelectBestCandidatePair(

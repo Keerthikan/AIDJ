@@ -22,8 +22,9 @@ namespace AIDJ
             bool wordplayDemo = args != null && args.Any(a => a.Equals("--wordplay-demo", StringComparison.OrdinalIgnoreCase));
             bool mashupDemo = args != null && args.Any(a => a.Equals("--mashup-demo", StringComparison.OrdinalIgnoreCase));
             bool dropSwapDemo = args != null && args.Any(a => a.Equals("--dropswap-demo", StringComparison.OrdinalIgnoreCase));
+            bool fxDemo = args != null && args.Any(a => a.Equals("--fx-demo", StringComparison.OrdinalIgnoreCase));
             bool useAiPlanner = args != null && args.Any(a => a.Equals("--ai-planner", StringComparison.OrdinalIgnoreCase));
-            bool headless = simulate || renderTransitions || syncLyrics || wordplayDemo || mashupDemo || dropSwapDemo;
+            bool headless = simulate || renderTransitions || syncLyrics || wordplayDemo || mashupDemo || dropSwapDemo || fxDemo;
             var pathArgs = args?.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToArray() ?? Array.Empty<string>();
 
             if (!headless && !Console.IsOutputRedirected)
@@ -79,6 +80,12 @@ namespace AIDJ
                     {
                         string dDir = Path.Combine(Path.GetDirectoryName(libraryPath) ?? Directory.GetCurrentDirectory(), "RenderedTransitions");
                         RunDropSwapDemo(library, dDir);
+                        return;
+                    }
+                    if (fxDemo)
+                    {
+                        string fxDir = Path.Combine(Path.GetDirectoryName(libraryPath) ?? Directory.GetCurrentDirectory(), "RenderedTransitions");
+                        RunDjFxDemo(library, fxDir);
                         return;
                     }
                     if (mashupDemo)
@@ -169,6 +176,42 @@ namespace AIDJ
             {
                 Bass.Free();
             }
+        }
+
+        private static void RunDjFxDemo(List<TrackData> library, string renderOutputDir)
+        {
+            Console.WriteLine("\n================ SCENARIO-DRIVEN DJ FX DEMO (Beat-Roll / Baby Scratch / Vinyl Brake) ================");
+            Directory.CreateDirectory(renderOutputDir);
+
+            void RenderFx(TrackData a, TrackData b, string mode, string fileName)
+            {
+                if (a == null || b == null) return;
+                var spec = HeuristicTransitionPlanner.PlanDjFxTransition(a, b, forcedMode: mode);
+                Console.WriteLine($"\n--- FX [{spec.Style}]: {a.Title} ({a.Bpm:F0} BPM) --> {b.Title} ({b.Bpm:F0} BPM) ---");
+                Console.WriteLine($"  StartA={spec.StartOffsetA:F2}s -> ExitA={spec.ExitAnchorA:F2}s | StartB={spec.StartOffsetB:F2}s | Dur={spec.DurationSeconds:F2}s");
+                string wavPath = Path.Combine(renderOutputDir, fileName);
+                bool ok = TransitionRenderer.RenderToWav(a, b, spec, wavPath, leadInSec: 4.0, leadOutSec: 6.0);
+                Console.WriteLine(ok ? $"  🎵 Rendered WAV: {wavPath}" : $"  ❌ Failed: {wavPath}");
+            }
+
+            // 1) Club/House Beat-Roll (Loop-Halving) -> Drop: pick two high-energy >=120 BPM harmonic tracks
+            var houseA = library.FirstOrDefault(t => t.Bpm >= 124 && t.Bpm <= 132 && t.Title.Contains("S&M", StringComparison.OrdinalIgnoreCase))
+                         ?? library.FirstOrDefault(t => t.Bpm >= 120);
+            var houseB = library.FirstOrDefault(t => t != houseA && t.Bpm >= 124 && t.Bpm <= 132 && TrackAnalysisService.IsHarmonicNeighbor(houseA?.Key, t.Key))
+                         ?? library.FirstOrDefault(t => t != houseA && t.Bpm >= 120);
+            RenderFx(houseA, houseB, "BeatRollDrop", "fx_01_BeatRoll_LoopHalving.wav");
+
+            // 2) Hip-Hop Baby Scratch -> Drop: pick two <112 BPM tracks
+            var hipA = library.FirstOrDefault(t => t.Bpm >= 85 && t.Bpm <= 105 && t.Title.Contains("Vossi", StringComparison.OrdinalIgnoreCase))
+                       ?? library.FirstOrDefault(t => t.Bpm >= 80 && t.Bpm <= 108);
+            var hipB = library.FirstOrDefault(t => t != hipA && t.Bpm >= 85 && t.Bpm <= 105 && t.Title.Contains("In Da Club", StringComparison.OrdinalIgnoreCase))
+                       ?? library.FirstOrDefault(t => t != hipA && t.Bpm >= 80 && t.Bpm <= 108);
+            RenderFx(hipA, hipB, "BabyScratchDrop", "fx_02_BabyScratch_Drop.wav");
+
+            // 3) Large BPM-Jump Vinyl Brake -> Drop: pick a >20 BPM jump pair (e.g. Hip-Hop -> House)
+            var slowA = hipB ?? library.OrderBy(t => t.Bpm).FirstOrDefault();
+            var fastB = library.FirstOrDefault(t => t != slowA && TrackAnalysisService.CalculateEffectiveBpmDiff(slowA.Bpm, t.Bpm) >= 20f);
+            RenderFx(slowA, fastB, "VinylBrakeDrop", "fx_03_VinylBrake_BpmJump.wav");
         }
 
         private static void RunDropSwapDemo(List<TrackData> library, string renderOutputDir)
