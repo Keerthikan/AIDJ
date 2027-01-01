@@ -356,21 +356,16 @@ namespace AIDJ
                 }
             }
 
-            Console.WriteLine("\n================ SIMULATED DJ SET & TRANSITIONS ================");
-            var remaining = new List<TrackData>(library);
-            var current = remaining.OrderBy(t => t.Bpm).First();
-            remaining.Remove(current);
-            var ctx = new DjContext();
-
+            Console.WriteLine("\n================ SIMULATED DJ SET & TRANSITIONS (2-Opt Global Set Order) ================");
+            var setOrder = TrackSelector.BuildOptimalSetOrder(library);
             int step = 1;
             int totalTransitions = 0;
             int smoothTransitions = 0;
             var gapSuggestions = new List<string>();
-            while (remaining.Count > 0)
+            for (int idx = 0; idx < setOrder.Count - 1; idx++)
             {
-                ctx.TargetEnergy = current.Energy;
-                var next = TrackSelector.ChooseNext(remaining, current, ctx);
-                if (next == null) break;
+                var current = setOrder[idx];
+                var next = setOrder[idx + 1];
 
                 var tCtx = new TransitionContext
                 {
@@ -446,8 +441,6 @@ namespace AIDJ
                         : $"  ❌ Failed to render WAV: {wavPath}");
                 }
 
-                remaining.Remove(next);
-                current = next;
                 step++;
             }
 
