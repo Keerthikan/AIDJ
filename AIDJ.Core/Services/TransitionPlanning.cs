@@ -121,18 +121,24 @@ namespace AIDJ.Core.Services
                               TrackAnalysisService.IsHarmonicNeighbor(current.Key, next.Key);
             bool harmonicMerge = isHarmonic && effectiveBpmDiff <= 10.0f;
 
-            // Automatic Style Selection: if (A, B) is a textbook Breakdown->Drop club mashup pair
-            // (tight BPM <= 4, harmonic key, vocal hook on A, Breakdown->Drop arc on B, matching energy),
-            // automatically upgrade the set transition to a full MashupBlend!
-            bool hasVocalA = (current.Sections != null && current.Sections.Any(s => s.Type == TrackSectionType.Chorus || s.HasVocals))
+            // Data-driven Style Selection: only consider MashupBlend when both tracks' ACTUAL local windows
+            // match in energy/density (prevents pairing a quiet ballad verse with a heavy tech-house beat)
+            // AND Track A has played through its main body (>= 40% duration)!
+            bool hasVocalA = (current.Sections != null && current.Sections.Any(s => s.Type == TrackSectionType.Chorus && s.Start >= current.Duration.TotalSeconds * 0.35))
                              || (current.Lyrics != null && current.Lyrics.Count >= 10);
             var breakdownB = next.Sections?.FirstOrDefault(s => s.Type == TrackSectionType.Breakdown && s.Start >= 15.0 && (s.End - s.Start) >= 6.0);
-            bool hasBreakdownDropB = breakdownB != null && next.Sections.Any(s =>
-                (s.Type == TrackSectionType.Drop || s.Type == TrackSectionType.Chorus) &&
-                s.Start >= breakdownB.End - 1.5 && s.Start <= breakdownB.End + 4.0);
-            if (isHarmonic && effectiveBpmDiff <= 4.0f && hasVocalA && hasBreakdownDropB && Math.Abs(current.Energy - next.Energy) <= 0.06f)
+            var dropAfterBreakdownB = breakdownB != null
+                ? next.Sections.FirstOrDefault(s => (s.Type == TrackSectionType.Drop || s.Type == TrackSectionType.Chorus) && s.Start >= breakdownB.End - 1.5 && s.Start <= breakdownB.End + 4.0)
+                : null;
+            if (isHarmonic && effectiveBpmDiff <= 4.0f && hasVocalA && dropAfterBreakdownB != null)
             {
-                return PlanMashupBlend(current, next);
+                var mashupCandidate = PlanMashupBlend(current, next);
+                double localEnergyA = ComputeWindowAverageEnergy(current, mashupCandidate.StartOffsetA, mashupCandidate.ExitAnchorA);
+                double localEnergyB = ComputeWindowAverageEnergy(next, dropAfterBreakdownB.Start, Math.Min(next.Duration.TotalSeconds, dropAfterBreakdownB.Start + 12.0));
+                bool playedEnoughA = mashupCandidate.StartOffsetA >= current.Duration.TotalSeconds * 0.35;
+                bool localEnergyMatches = localEnergyA >= 0.08 && localEnergyB >= 0.08 && Math.Abs(localEnergyA - localEnergyB) <= 0.04;
+                if (playedEnoughA && localEnergyMatches)
+                    return mashupCandidate;
             }
 
             // 1. Phrase-quantized base transition duration (in whole bars of B)
@@ -1018,13 +1024,15 @@ namespace AIDJ.Core.Services
                 duckEndRel = -1.0;
                 duration = ((barsBeforeDrop + dropPayoffBars) * barLenB) / Math.Max(0.5, bpmRatio);
 
-                // Align Track A's peak vocal hook / Chorus 1 directly onto Beat 1 of Track B's Drop (duckEndRel)!
+                // Align Track A's peak vocal hook / Chorus (preferring the main body >= 35% of the track so we never exit 7s in!)
+                double minHookTimeA = Math.Max(barsBeforeDrop * barLenA + 4.0, current.Duration.TotalSeconds * 0.35);
                 var peakChorusA = current.Sections?
-                    .FirstOrDefault(s => (s.Type == TrackSectionType.Chorus || s.HasVocals) && s.Start >= barsBeforeDrop * barLenA + 4.0);
+                    .FirstOrDefault(s => s.Type == TrackSectionType.Chorus && s.Start >= minHookTimeA)
+                    ?? current.Sections?.FirstOrDefault(s => (s.Type == TrackSectionType.Chorus || s.HasVocals) && s.Start >= barsBeforeDrop * barLenA + 4.0);
                 double rawHookA = peakChorusA != null
                     ? peakChorusA.Start
-                    : (current.Lyrics?.FirstOrDefault(l => l.IsHook && l.Start >= barsBeforeDrop * barLenA + 4.0)?.Start
-                       ?? Math.Max(barsBeforeDrop * barLenA + 4.0, current.Duration.TotalSeconds * 0.30));
+                    : (current.Lyrics?.FirstOrDefault(l => l.IsHook && l.Start >= minHookTimeA)?.Start
+                       ?? Math.Max(minHookTimeA, current.Duration.TotalSeconds * 0.40));
 
                 // Snap Track A's peak vocal entry strictly to a TRUE 4-bar Beat-1 phrase downbeat, then back-calculate StartOffsetA
                 double hookDownbeatA = SnapToStrictBar(rawHookA, trueDownbeatA, current.Bpm, barsPerPhrase: 4);
