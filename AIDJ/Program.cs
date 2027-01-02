@@ -23,8 +23,9 @@ namespace AIDJ
             bool mashupDemo = args != null && args.Any(a => a.Equals("--mashup-demo", StringComparison.OrdinalIgnoreCase));
             bool dropSwapDemo = args != null && args.Any(a => a.Equals("--dropswap-demo", StringComparison.OrdinalIgnoreCase));
             bool fxDemo = args != null && args.Any(a => a.Equals("--fx-demo", StringComparison.OrdinalIgnoreCase));
+            bool bridgeDemo = args != null && args.Any(a => a.Equals("--bridge-demo", StringComparison.OrdinalIgnoreCase));
             bool useAiPlanner = args != null && args.Any(a => a.Equals("--ai-planner", StringComparison.OrdinalIgnoreCase));
-            bool headless = simulate || renderTransitions || syncLyrics || wordplayDemo || mashupDemo || dropSwapDemo || fxDemo;
+            bool headless = simulate || renderTransitions || syncLyrics || wordplayDemo || mashupDemo || dropSwapDemo || fxDemo || bridgeDemo;
             var pathArgs = args?.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToArray() ?? Array.Empty<string>();
 
             if (!headless && !Console.IsOutputRedirected)
@@ -99,6 +100,12 @@ namespace AIDJ
                     {
                         string fxDir = Path.Combine(Path.GetDirectoryName(libraryPath) ?? Directory.GetCurrentDirectory(), "RenderedTransitions");
                         RunDjFxDemo(library, fxDir);
+                        return;
+                    }
+                    if (bridgeDemo)
+                    {
+                        string brDir = Path.Combine(Path.GetDirectoryName(libraryPath) ?? Directory.GetCurrentDirectory(), "RenderedTransitions");
+                        RunSampleBridgeDemo(library, brDir);
                         return;
                     }
                     if (mashupDemo)
@@ -189,6 +196,27 @@ namespace AIDJ
             {
                 Bass.Free();
             }
+        }
+
+        private static void RunSampleBridgeDemo(List<TrackData> library, string renderOutputDir)
+        {
+            Console.WriteLine("\n================ SAMPLE-BRIDGE DEMO (Pop Vocal Sample -> Techno/House Drum Bridge) ================");
+            Directory.CreateDirectory(renderOutputDir);
+
+            var popTrack = library.FirstOrDefault(t => t.Title.Contains("Titanium", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(t.Path).Contains("Titanium", StringComparison.OrdinalIgnoreCase));
+            var houseTrack = library.FirstOrDefault(t => t.Title.Contains("Rhyme Dust", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(t.Path).Contains("Rhyme Dust", StringComparison.OrdinalIgnoreCase));
+            if (popTrack == null || houseTrack == null)
+            {
+                Console.WriteLine("Could not find Titanium and Rhyme Dust in MusicLibrary.");
+                return;
+            }
+
+            var spec = HeuristicTransitionPlanner.PlanSampleBridge(popTrack, houseTrack);
+            Console.WriteLine($"  Track A (Pop Vocal Sample): {popTrack.Title} ({popTrack.Bpm:F0} BPM) @ StartA={spec.StartOffsetA:F2}s -> ExitA={spec.ExitAnchorA:F2}s");
+            Console.WriteLine($"  Track B (House Drum Bridge): {houseTrack.Title} ({houseTrack.Bpm:F0} BPM) @ StartB={spec.StartOffsetB:F2}s | Dur={spec.DurationSeconds:F2}s");
+            string wavPath = Path.Combine(renderOutputDir, "bridge_01_Titanium_to_Rhyme_Dust.wav");
+            bool ok = TransitionRenderer.RenderToWav(popTrack, houseTrack, spec, wavPath, leadInSec: 4.0, leadOutSec: 6.0);
+            Console.WriteLine(ok ? $"  🎵 Rendered WAV: {wavPath}" : $"  ❌ Failed: {wavPath}");
         }
 
         private static void RunDjFxDemo(List<TrackData> library, string renderOutputDir)

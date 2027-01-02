@@ -1469,6 +1469,93 @@ namespace AIDJ.Core.Services
         }
 
         /// <summary>
+        /// Open-Format Sample-Bridge Transition (e.g. Pop -> Techno/House):
+        /// Strips away Track A's instrumentation via HPF while keeping Track A's isolated vocal hook floating in reverb,
+        /// brings in a 4-bar Low-Pass filtered instrumental drum loop of Track B opening 450Hz -> 18kHz,
+        /// then releases dead-on Beat 1 into full Track B!
+        /// </summary>
+        public static TransitionSpec PlanSampleBridge(TrackData current, TrackData next)
+        {
+            double barLenA = current.Bpm > 30 ? (60.0 / current.Bpm) * 4.0 : 2.0;
+            double barLenB = next.Bpm > 30 ? (60.0 / next.Bpm) * 4.0 : 2.0;
+
+            float bpmRatio = (current.Bpm > 30 && next.Bpm > 30) ? Math.Clamp(current.Bpm / next.Bpm, 0.90f, 1.10f) : 1.0f;
+            float lockedTempoB = bpmRatio * 100f;
+
+            // Pick a strong vocal chorus exit in the main body of Track A (>= 35%)
+            var bestPair = SelectBestCandidatePair(current, next, barLenA * 6.0);
+            double exitAnchorA = RefineExitAnchorA(bestPair.ExitA.Time, current.Lyrics);
+            double loopLengthB = Math.Clamp(barLenB * 2.0, 3.0, 5.0);
+            int loopRepeatsB = 2; // 4-bar filtered drum bridge
+            double loopTotalRelT = (loopLengthB * loopRepeatsB) / Math.Max(0.5, bpmRatio);
+
+            double duration = barLenA * 2.0 + loopTotalRelT; // 2-bar pop strip + 4-bar filtered drum bridge = 6 bars
+            double startOffsetA = SnapToBeatGrid(Math.Max(0.0, exitAnchorA - duration), current.FirstBeatSeconds, current.FirstDownbeatSeconds, current.Bpm, preferDownbeat: true);
+            exitAnchorA = startOffsetA + duration;
+
+            double startOffsetB = SnapToBeatGrid(bestPair.EntryB.Time, next.FirstBeatSeconds, next.FirstDownbeatSeconds, next.Bpm, preferDownbeat: true);
+            double vocalMuteA = barLenA * 4.0; // Vocal floats over first 2 bars of Track B's drum bridge, then dissolves into reverb!
+
+            var spec = new TransitionSpec
+            {
+                DurationSeconds = duration,
+                StartOffsetA = startOffsetA,
+                ExitAnchorA = exitAnchorA,
+                ExitReasonA = $"{bestPair.ExitA.Reason} [SampleBridge]",
+                StartOffsetB = startOffsetB,
+                DropAnchorB = startOffsetB,
+                EntryReasonB = $"{bestPair.EntryB.Reason} [SampleBridge 4-bar LPF Drum Bridge]",
+                Style = "SampleBridge",
+                UseVocalStemMuteA = true,
+                VocalMuteOffsetSeconds = vocalMuteA,
+                UseVocalStemGateB = true,
+                VocalUnmuteOffsetBSeconds = duration - 0.15,
+                LoopLengthBSeconds = loopLengthB,
+                LoopRepeatCountB = loopRepeatsB
+            };
+
+            int steps = Math.Max(30, (int)(duration * 25));
+            double stripEnd = barLenA * 2.0;
+            for (int i = 0; i <= steps; i++)
+            {
+                double t = i * (duration / steps);
+                // Bars 1-2: strip Track A's pop instrumental smoothly via HPF + volume fade
+                float instVolA = t < stripEnd ? (float)Math.Cos((t / stripEnd) * Math.PI * 0.5) : 0.0f;
+                float hpA = t < stripEnd ? (float)(30.0 + (t / stripEnd) * 2400.0) : 2500f;
+                float lowA = t < stripEnd ? (float)(-24.0 * (t / stripEnd)) : -24f;
+
+                // Bars 3-6: Track B's instrumental drum bridge rises with LPF opening 450 Hz -> 18 kHz
+                double bridgeP = t <= stripEnd ? 0.0 : Math.Clamp((t - stripEnd) / Math.Max(0.5, duration - stripEnd), 0.0, 1.0);
+                float instVolB = t <= stripEnd ? 0.0f : (float)(0.45 + 0.55 * bridgeP);
+                float lpB = (float)(450.0 * Math.Pow(18000.0 / 450.0, bridgeP)); // exponential filter sweep
+
+                // Track A's isolated vocal floats cleanly until vocalMuteA, then fades into reverb tail
+                float vocalVolA = 0.85f;
+                const double vocFade = 0.50;
+                if (t >= vocalMuteA + vocFade) vocalVolA = 0.0f;
+                else if (t > vocalMuteA) vocalVolA = 0.85f * (float)Math.Cos(((t - vocalMuteA) / vocFade) * Math.PI * 0.5);
+
+                spec.Points.Add(new TransitionPoint
+                {
+                    TimeSeconds = t,
+                    VolumeA = instVolA,
+                    VolumeB = instVolB,
+                    FilterCutoffA = hpA,
+                    FilterCutoffB = lpB,
+                    LowGainDbA = lowA,
+                    MidGainDbA = 0f,
+                    LowGainDbB = (float)(-12.0 * (1.0 - bridgeP)),
+                    MidGainDbB = vocalVolA > 0.2f ? -3.0f : 0f,
+                    VocalVolA = vocalVolA,
+                    VocalVolB = t >= duration - 0.15 ? 1.0f : 0.0f,
+                    TempoPercentB = lockedTempoB
+                });
+            }
+
+            return spec;
+        }
+
+        /// <summary>
         /// Scenario-driven DJ FX planner: automatically chooses between VinylBrakeDrop (large BPM jump),
         /// BabyScratchDrop (Hip-Hop / R&B < 112 BPM), and BeatRollDrop (high-energy Club/House >= 115 BPM)
         /// using general musical heuristics.

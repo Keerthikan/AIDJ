@@ -213,9 +213,9 @@ namespace AIDJ.Core.Services
                 using var pcmStream = new MemoryStream();
                 using var writer = new BinaryWriter(pcmStream);
 
-                // Optional stereo room reverb for Vocal Mix-Glue in MashupBlend / WordplayInterplay
-                var vocalReverbA = (srcAVoc != 0 && (spec.Style == "MashupBlend" || spec.Style == "WordplayInterplay"))
-                    ? new StereoRoomReverb(SampleRate, decay: 0.52f, damp: 0.48f)
+                // Optional stereo room reverb for Vocal Mix-Glue in MashupBlend / WordplayInterplay / SampleBridge
+                var vocalReverbA = (srcAVoc != 0 && (spec.Style == "MashupBlend" || spec.Style == "WordplayInterplay" || spec.Style == "SampleBridge"))
+                    ? new StereoRoomReverb(SampleRate, decay: spec.Style == "SampleBridge" ? 0.68f : 0.52f, damp: 0.45f)
                     : null;
 
                 int totalChunks = (int)Math.Ceiling(totalDur / ChunkSeconds);
@@ -260,7 +260,7 @@ namespace AIDJ.Core.Services
                             if (fxLowB != 0) Bass.FXSetParameters(fxLowB, lowB);
                             if (fxMidB != 0) Bass.FXSetParameters(fxMidB, midB);
 
-                            if (spec.Style == "DropSwap")
+                            if (spec.Style == "DropSwap" || spec.Style == "SampleBridge")
                             {
                                 fxHpA = Bass.ChannelSetFX(srcA, EffectType.BQF, 3);
                                 hpA = new BQFParameters { lFilter = BQFType.HighPass, fCenter = Math.Max(30f, pt.FilterCutoffA), fGain = 0f, fBandwidth = 1f };
@@ -295,7 +295,7 @@ namespace AIDJ.Core.Services
                         volA = pt.VolumeA;
                         if (stemsA.IsAvailable && spec.UseVocalStemMuteA)
                         {
-                            if (spec.Style == "MashupBlend")
+                            if (spec.Style == "MashupBlend" || spec.Style == "SampleBridge")
                             {
                                 // Clean 1:1 rendering: trust the data-driven planner's exact vocal envelope (no renderer overrides!)
                                 vocalVolA = pt.VocalVolA;
@@ -416,9 +416,9 @@ namespace AIDJ.Core.Services
                             }
                         }
 
-                        // In MashupBlend mode, Track A's vocal stem runs INDEPENDENTLY of Track A's instrumental volume
-                        // (so Track A's beat can glide to 0 while Track A's pitch-matched acapella rides over Track B's beat!).
-                        float vocGainA = spec.Style == "MashupBlend"
+                        // In MashupBlend & SampleBridge mode, Track A's vocal stem runs INDEPENDENTLY of Track A's instrumental volume
+                        // (so Track A's pop beat can sweep to 0 while Track A's vocal floats in reverb over Track B's drum bridge!).
+                        float vocGainA = (spec.Style == "MashupBlend" || spec.Style == "SampleBridge")
                             ? (inLeadIn ? 1.0f : vocalVolA)
                             : (volA * vocalVolA);
                         float dryVocA = sampleAVoc * vocGainA;
@@ -426,7 +426,8 @@ namespace AIDJ.Core.Services
                         {
                             int ch = i % Channels;
                             float wet = vocalReverbA.ProcessSample(dryVocA, ch);
-                            dryVocA = dryVocA * 0.92f + wet * 0.18f;
+                            float wetMix = spec.Style == "SampleBridge" ? 0.30f : 0.18f;
+                            dryVocA = dryVocA * 0.90f + wet * wetMix;
                         }
                         float mixA = ((sampleA * volA) + dryVocA) * gainTrimA;
                         if (inTransition && fxBufferA != null)
