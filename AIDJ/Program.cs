@@ -145,6 +145,19 @@ namespace AIDJ
                     engine.SelectNextTrack();
                     var nextTrack = engine.NextTrack;
 
+                    // Background studio pre-render: while Track A plays, pre-render the exact stem/loop/mashup transition WAV
+                    // so live playback gets 100% of the offline studio engine quality with zero real-time CPU dropouts!
+                    Task<string> preRenderTask = null;
+                    if (nextTrack != null && engine.PlannedTransition != null)
+                    {
+                        var planSnap = engine.PlannedTransition;
+                        string liveTmpPath = Path.Combine(Path.GetTempPath(), $"aidj_live_trans_{Guid.NewGuid():N}.wav");
+                        preRenderTask = Task.Run(() =>
+                            TransitionRenderer.RenderToWav(currentTrack, nextTrack, planSnap, liveTmpPath, leadInSec: 0.0, leadOutSec: 0.0)
+                                ? liveTmpPath
+                                : null);
+                    }
+
                     bool transitioned = false;
 
                     // Monitoring loop
@@ -174,7 +187,16 @@ namespace AIDJ
                             var spec = engine.PrepareTransition();
                             if (spec != null)
                             {
-                                await transitionService.PlayPlannedTransition(engine.CurrentHandle, engine.NextHandle, spec);
+                                string readyWav = (preRenderTask != null && preRenderTask.IsCompletedSuccessfully) ? preRenderTask.Result : null;
+                                if (!string.IsNullOrEmpty(readyWav) && File.Exists(readyWav))
+                                {
+                                    await transitionService.PlayPreRenderedTransition(engine.CurrentHandle, engine.NextHandle, spec, readyWav);
+                                    try { File.Delete(readyWav); } catch { }
+                                }
+                                else
+                                {
+                                    await transitionService.PlayPlannedTransition(engine.CurrentHandle, engine.NextHandle, spec);
+                                }
                             }
 
                             break;

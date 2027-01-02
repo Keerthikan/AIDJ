@@ -1,3 +1,6 @@
+using System;
+using System.IO;
+using System.Linq;
 using ManagedBass;
 using ManagedBass.Fx;
 using System.Threading.Tasks;
@@ -81,7 +84,59 @@ namespace AIDJ.Core.Services
             Bass.ChannelStop(currentStream);
         }
 
-        // 3. PLANNED TRANSITION (Parametric AI plan)
+        // 3. STUDIO PRE-RENDERED TRANSITION (Live playback with full ONNX stems, auto-loops, MashupBlend & SampleBridge!)
+        public async Task PlayPreRenderedTransition(int outgoingHandle, int incomingHandle, TransitionSpec spec, string preRenderedWavPath)
+        {
+            if (string.IsNullOrEmpty(preRenderedWavPath) || !File.Exists(preRenderedWavPath))
+            {
+                await PlayPlannedTransition(outgoingHandle, incomingHandle, spec);
+                return;
+            }
+
+            int transHandle = Bass.CreateStream(preRenderedWavPath, 0, 0, BassFlags.Default);
+            if (transHandle == 0)
+            {
+                await PlayPlannedTransition(outgoingHandle, incomingHandle, spec);
+                return;
+            }
+
+            try
+            {
+                // Position incoming Track B right where the transition ends so the handoff is seamless
+                double endOffsetB = spec.StartOffsetB + spec.DurationSeconds;
+                if (spec.LoopRepeatCountB > 0 && spec.LoopLengthBSeconds > 0.5)
+                    endOffsetB = spec.StartOffsetB + Math.Max(0.0, spec.DurationSeconds - spec.LoopLengthBSeconds * spec.LoopRepeatCountB);
+                Bass.ChannelSetPosition(incomingHandle, Bass.ChannelSeconds2Bytes(incomingHandle, Math.Max(0.0, endOffsetB)));
+                Bass.ChannelSetAttribute(incomingHandle, ChannelAttribute.Volume, 0f);
+
+                // Seamless 40ms handoff from outgoingHandle -> studio pre-rendered transition WAV
+                Bass.ChannelSetAttribute(transHandle, ChannelAttribute.Volume, 0f);
+                Bass.ChannelPlay(transHandle);
+                Bass.ChannelSlideAttribute(transHandle, ChannelAttribute.Volume, 1f, 40);
+                Bass.ChannelSlideAttribute(outgoingHandle, ChannelAttribute.Volume, 0f, 40);
+                await Task.Delay(50);
+                Bass.ChannelStop(outgoingHandle);
+                Bass.StreamFree(outgoingHandle);
+
+                // Wait until 50ms before the transition WAV ends
+                double transDurSec = Bass.ChannelBytes2Seconds(transHandle, Bass.ChannelGetLength(transHandle));
+                int waitMs = Math.Max(0, (int)((transDurSec - 0.05) * 1000.0));
+                if (waitMs > 0) await Task.Delay(waitMs);
+
+                // Seamless 40ms handoff from transition WAV -> live incomingHandle
+                Bass.ChannelPlay(incomingHandle);
+                Bass.ChannelSlideAttribute(incomingHandle, ChannelAttribute.Volume, 1f, 40);
+                Bass.ChannelSlideAttribute(transHandle, ChannelAttribute.Volume, 0f, 40);
+                await Task.Delay(50);
+                Bass.ChannelStop(transHandle);
+            }
+            finally
+            {
+                Bass.StreamFree(transHandle);
+            }
+        }
+
+        // 4. PLANNED TRANSITION (Parametric AI plan)
         public async Task PlayPlannedTransition(int outgoingHandle, int incomingHandle, TransitionSpec spec)
         {
             if (spec == null || spec.Points == null || spec.Points.Count == 0)
