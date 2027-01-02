@@ -141,6 +141,14 @@ namespace AIDJ.Core.Services
                     return mashupCandidate;
             }
 
+            // Automatic Genre-Bridge Selection: when two tracks are close in BPM (<= 8) but non-harmonic
+            // (different keys/vibes, e.g. Pop -> Tech-House) and Track A has a vocal chorus, use SampleBridge
+            // to strip Track A's instrumentation and float the vocal into Track B's filtered drum bridge!
+            if (!isHarmonic && effectiveBpmDiff <= 8.0f && hasVocalA && current.Bpm >= 115f && next.Bpm >= 115f)
+            {
+                return PlanSampleBridge(current, next);
+            }
+
             // 1. Phrase-quantized base transition duration (in whole bars of B)
             double barLenB = next.Bpm > 30 ? (60.0 / next.Bpm) * 4.0 : 2.0;
             // True 8-bar (~15-16s) runway for tight harmonic blends (e.g. house/Afro-house); 4 bars for standard mixes
@@ -364,9 +372,11 @@ namespace AIDJ.Core.Services
 
             double aVocalSecs = ComputeActiveVocalSeconds(current.Lyrics, startOffsetA, startOffsetA + duration);
             bool useVocalStemMuteA = style != "VocalImmediateCut" && (aVocalSecs > 0.5 || loopRepeatsB > 0);
-            double vocalMuteAtT = loopRepeatsB > 0
-                ? Math.Clamp(loopReleaseRelT - 0.25, 0.5, duration - 0.8)
-                : ComputeVocalMuteOffset(current.Lyrics, startOffsetA, next.Lyrics, startOffsetB, duration);
+            double barLenAForMute = current.Bpm > 30 ? (60.0 / current.Bpm) * 4.0 : 2.0;
+            double vocalMuteAtT = ChooseDataDrivenVocalHandoff(
+                current, next, startOffsetA, startOffsetB,
+                loopRepeatsB > 0 ? loopReleaseRelT : duration,
+                barLenAForMute, bpmRatio);
 
             double entryPos = next.Duration.TotalSeconds > 0
                 ? startOffsetB / next.Duration.TotalSeconds
