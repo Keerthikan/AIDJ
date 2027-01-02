@@ -1494,7 +1494,8 @@ namespace AIDJ.Core.Services
             exitAnchorA = startOffsetA + duration;
 
             double startOffsetB = SnapToBeatGrid(bestPair.EntryB.Time, next.FirstBeatSeconds, next.FirstDownbeatSeconds, next.Bpm, preferDownbeat: true);
-            double vocalMuteA = barLenA * 4.0; // Vocal floats over first 2 bars of Track B's drum bridge, then dissolves into reverb!
+            // Data-driven vocal handoff: cut cleanly at a completed vocal phrase boundary so the reverb tail carries into Track B's drop!
+            double vocalMuteA = ChooseDataDrivenVocalHandoff(current, next, startOffsetA, startOffsetB, duration - barLenA * 0.5, barLenA, bpmRatio);
 
             var spec = new TransitionSpec
             {
